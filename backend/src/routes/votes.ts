@@ -5,8 +5,27 @@ const router = Router();
 
 router.get('/task/:taskId', async (req: Request, res: Response) => {
   try {
+    const task = await prisma.task.findUnique({
+      where: { id: req.params.taskId },
+    });
+
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    const votesHidden = task.revealedAt === null && task.status !== 'completed';
+    if (votesHidden) {
+      const votes = await prisma.vote.findMany({
+        where: { taskId: task.id },
+        select: { participantId: true },
+      });
+      res.json(votes);
+      return;
+    }
+
     const votes = await prisma.vote.findMany({
-      where: { taskId: req.params.taskId },
+      where: { taskId: task.id },
       include: {
         participant: true,
       },

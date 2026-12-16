@@ -2,7 +2,7 @@ import { useEffect, useCallback } from 'react';
 import { getSocket, disconnectSocket } from '../lib/socket';
 import { useSessionStore } from '../store/sessionStore';
 import { getAuthorId } from '../lib/userId';
-import type { VotingState } from '../types';
+import type { VotingStartedEvent, VotingState } from '../types';
 
 export const useSocket = () => {
   const {
@@ -65,24 +65,18 @@ export const useSocket = () => {
       addTask(task);
     });
 
-    socket.on('voting_started', ({ taskId, timeout, isRejoin, currentVotes }) => {
-      console.log('[useSocket] voting_started event received:', { taskId, timeout, isRejoin, currentVotesCount: currentVotes?.length });
+    socket.on('voting_started', ({ taskId, timeout, isRejoin, currentVotes, myVote }: VotingStartedEvent) => {
+      console.log('[useSocket] voting_started event received:', { taskId, timeout, isRejoin, currentVotesCount: currentVotes?.length, hasMyVote: typeof myVote === 'string' });
       
       const currentParticipants = useSessionStore.getState().participants;
       console.log('[useSocket] Current participants count:', currentParticipants.length);
       
       setCurrentTask(taskId);
       
-      // If rejoining, restore voted participants from currentVotes
+      // Who has voted comes from currentVotes. The card value does not.
       const votedParticipantIds = isRejoin && currentVotes 
-        ? currentVotes.map((v: { participantId: string }) => v.participantId)
+        ? currentVotes.map((vote) => vote.participantId)
         : [];
-      
-      // Check if current user has already voted (for rejoin scenario)
-      const myParticipantId = useSessionStore.getState().currentParticipantId;
-      const myExistingVote = isRejoin && currentVotes && myParticipantId
-        ? currentVotes.find((v: { participantId: string }) => v.participantId === myParticipantId)
-        : null;
       
       setVotingState({
         taskId,
@@ -93,11 +87,20 @@ export const useSocket = () => {
         participantsCount: currentParticipants.length,
       });
       
-      // Restore my vote if I already voted
-      if (myExistingVote) {
-        setMyVote(myExistingVote.value);
-      } else if (!isRejoin) {
+      // Restore this participant's card from myVote. If the field is absent,
+      // use a value on our own currentVotes entry when the server included one.
+      if (typeof myVote === 'string') {
+        setMyVote(myVote);
+      } else if (myVote === null || !isRejoin) {
         setMyVote(null);
+      } else {
+        const myParticipantId = useSessionStore.getState().currentParticipantId;
+        const ownVote = myParticipantId
+          ? currentVotes?.find((vote) => vote.participantId === myParticipantId)
+          : undefined;
+        if (typeof ownVote?.value === 'string') {
+          setMyVote(ownVote.value);
+        }
       }
       
       updateTask(taskId, { status: 'voting' });

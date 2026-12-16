@@ -229,23 +229,27 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
         // Get current votes for this task
         const votes = await prisma.vote.findMany({
           where: { taskId: activeVotingTask.id },
-          include: { participant: true },
         });
 
-        // Send voting_started event to the reconnected participant only
-        // Include current votes info for proper state restoration
-        socket.emit('voting_started', { 
-          taskId: activeVotingTask.id, 
-          timeout: session.votingTimeout || 120, 
+        // This branch only runs while status is 'voting', so a completed task
+        // never reaches here. Hide values until revealedAt is set.
+        // myVote is this socket's own card so the UI can restore it.
+        const votesHidden = activeVotingTask.revealedAt === null;
+        const ownVote = votes.find((vote) => vote.participantId === participant.id);
+
+        socket.emit('voting_started', {
+          taskId: activeVotingTask.id,
+          timeout: session.votingTimeout || 120,
           participantsCount: participants.length,
-          isRejoin: true, // Flag to indicate this is a rejoin
-          currentVotes: votes.map(v => ({ participantId: v.participantId, value: v.value })),
+          isRejoin: true,
+          currentVotes: votes.map((vote) => (
+            votesHidden
+              ? { participantId: vote.participantId }
+              : { participantId: vote.participantId, value: vote.value }
+          )),
+          ...(ownVote ? { myVote: ownVote.value } : {}),
         });
 
-        // If votes are already revealed, send votes_revealed event
-        // Note: In current implementation, votes are revealed immediately when timer ends or all voted
-        // But we need to track if votes were revealed. For now, we check if votes exist but timer would have ended
-        // This is a simplified approach - ideally we should store 'isRevealed' in the task
         logger.info(`[WS] Sent voting state to reconnected participant: ${votes.length} votes`);
       }
 
