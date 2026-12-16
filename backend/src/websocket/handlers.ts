@@ -35,6 +35,56 @@ const participantSockets = new Map<string, Set<string>>();
 // participantId -> grace-period timer waiting to remove a fully disconnected participant
 const pendingDisconnectTimers = new Map<string, NodeJS.Timeout>();
 
+// taskId -> voting countdown. Module-level so the socket that casts the last
+// vote can stop a timer started on another socket.
+const timerMap = new Map<string, NodeJS.Timeout>();
+
+// taskIds already revealed in this process. Paired with Task.revealedAt so
+// votes_revealed is emitted only once.
+const revealedTasks = new Set<string>();
+
+function stopTaskTimer(taskId: string): void {
+  const timer = timerMap.get(taskId);
+  if (!timer) {
+    return;
+  }
+  clearInterval(timer);
+  timerMap.delete(taskId);
+}
+
+function startTaskTimer(
+  sessionId: string,
+  taskId: string,
+  timeout: number,
+  io: Server,
+  prisma: PrismaClient,
+): void {
+  stopTaskTimer(taskId);
+
+  let remainingTime = timeout;
+  const timer = setInterval(() => {
+    if (revealedTasks.has(taskId)) {
+      stopTaskTimer(taskId);
+      return;
+    }
+
+    remainingTime--;
+    io.to(sessionId).emit('timer_updated', { taskId, remainingTime });
+
+    if (remainingTime <= 0) {
+      stopTaskTimer(taskId);
+      void revealVotes(sessionId, taskId, prisma, io);
+    }
+  }, 1000);
+
+  timerMap.set(taskId, timer);
+}
+
+function clearTaskRuntimeState(taskId: string): void {
+  stopTaskTimer(taskId);
+  revealedTasks.delete(taskId);
+}
+
 function registerParticipantSocket(participantId: string, socketId: string): void {
   let sockets = participantSockets.get(participantId);
   if (!sockets) {
@@ -80,9 +130,6 @@ function clearParticipantConnectionState(participantId: string): void {
 }
 
 export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaClient) {
-  const timerMap = new Map<string, NodeJS.Timeout>();
-  const revealedTasks = new Set<string>();
-
   // Heartbeat handler
   socket.on('ping', async () => {
     const participantId = socket.data.participantId;
@@ -171,12 +218,12 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
       // Send confirmation to the joined participant with their ID
       socket.emit('join_confirmed', { participantId: participant.id });
 
-      // Check if there's active voting and notify the reconnected participant
-      const activeVotingTask = await prisma.task.findFirst({
-        where: { sessionId, status: 'voting' },
-      });
+      // Resume the session's current task, not an older row that is still marked voting.
+      const activeVotingTask = session.currentTaskId
+        ? await prisma.task.findUnique({ where: { id: session.currentTaskId } })
+        : null;
 
-      if (activeVotingTask) {
+      if (activeVotingTask && activeVotingTask.status === 'voting') {
         logger.info(`[WS] Active voting found for task ${activeVotingTask.id}, notifying reconnected participant`);
         
         // Get current votes for this task
@@ -251,6 +298,24 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
       }
       
       const timeout = session.votingTimeout || 120;
+      const previousTaskId = session.currentTaskId;
+
+      if (previousTaskId && previousTaskId !== taskId) {
+        stopTaskTimer(previousTaskId);
+        // An unrevealed vote returns to the backlog. A revealed task keeps
+        // revealedAt and is simply no longer the session's current task.
+        await prisma.task.updateMany({
+          where: {
+            id: previousTaskId,
+            status: 'voting',
+            revealedAt: null,
+          },
+          data: { status: 'pending' },
+        });
+      }
+
+      stopTaskTimer(taskId);
+      revealedTasks.delete(taskId);
 
       await prisma.session.update({
         where: { id: sessionId },
@@ -259,38 +324,17 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
 
       await prisma.task.update({
         where: { id: taskId },
-        data: { status: 'voting' },
+        data: { status: 'voting', revealedAt: null },
       });
 
       await prisma.vote.deleteMany({ where: { taskId } });
-
-      // Reset revealed status for this task when starting new voting
-      revealedTasks.delete(taskId);
 
       logger.info(`[WS] Emitting voting_started to session ${sessionId}`);
       
       const activeParticipants = await getActiveParticipants(sessionId, prisma);
       io.to(sessionId).emit('voting_started', { taskId, timeout, participantsCount: activeParticipants.length });
 
-      let remainingTime = timeout;
-      const timer = setInterval(() => {
-        // Don't send updates if votes were already revealed (race condition protection)
-        if (revealedTasks.has(taskId)) {
-          clearInterval(timer);
-          return;
-        }
-
-        remainingTime--;
-        io.to(sessionId).emit('timer_updated', { taskId, remainingTime });
-
-        if (remainingTime <= 0) {
-          clearInterval(timer);
-          timerMap.delete(taskId);
-          revealVotes(sessionId, taskId, prisma, io, revealedTasks);
-        }
-      }, 1000);
-
-      timerMap.set(taskId, timer);
+      startTaskTimer(sessionId, taskId, timeout, io, prisma);
 
       logger.info(`Voting started for task ${taskId} in session ${sessionId}`);
     } catch (error) {
@@ -343,12 +387,7 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
 
       if (votes.length === participants.length) {
         logger.info(`[WS] All votes received, revealing votes for task ${taskId}`);
-        const timer = timerMap.get(taskId);
-        if (timer) {
-          clearInterval(timer);
-          timerMap.delete(taskId);
-        }
-        revealVotes(sessionId, taskId, prisma, io, revealedTasks);
+        await revealVotes(sessionId, taskId, prisma, io);
       }
 
       logger.info(`Vote submitted for task ${taskId}`);
@@ -368,12 +407,7 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
       }
 
       logger.info(`[WS] Manual reveal votes requested for task ${taskId}`);
-      const timer = timerMap.get(taskId);
-      if (timer) {
-        clearInterval(timer);
-        timerMap.delete(taskId);
-      }
-      revealVotes(sessionId, taskId, prisma, io, revealedTasks);
+      await revealVotes(sessionId, taskId, prisma, io);
     } catch (error) {
       logger.error('Error revealing votes:', error);
       socket.emit('error', { message: 'Failed to reveal votes' });
@@ -389,43 +423,19 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
         return;
       }
 
-      // Clear existing timer if any
-      const existingTimer = timerMap.get(taskId);
-      if (existingTimer) {
-        clearInterval(existingTimer);
-        timerMap.delete(taskId);
-      }
+      clearTaskRuntimeState(taskId);
 
       await prisma.vote.deleteMany({ where: { taskId } });
+      await prisma.task.update({
+        where: { id: taskId },
+        data: { revealedAt: null },
+      });
 
       // Get session to use configured voting timeout
       const session = await prisma.session.findUnique({ where: { id: sessionId } });
       const timeout = session?.votingTimeout || 120;
-      
-      // Reset revealed status for this task when resetting voting
-      revealedTasks.delete(taskId);
-      
-      // Restart the timer
-      let remainingTime = timeout;
-      
-      const timer = setInterval(() => {
-        // Don't send updates if votes were already revealed (race condition protection)
-        if (revealedTasks.has(taskId)) {
-          clearInterval(timer);
-          return;
-        }
 
-        remainingTime--;
-        io.to(sessionId).emit('timer_updated', { taskId, remainingTime });
-
-        if (remainingTime <= 0) {
-          clearInterval(timer);
-          timerMap.delete(taskId);
-          revealVotes(sessionId, taskId, prisma, io, revealedTasks);
-        }
-      }, 1000);
-
-      timerMap.set(taskId, timer);
+      startTaskTimer(sessionId, taskId, timeout, io, prisma);
 
       io.to(sessionId).emit('voting_reset', { taskId, timeout });
       logger.info(`Voting reset for task ${taskId}, timer restarted with ${timeout}s`);
@@ -445,6 +455,8 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
       }
 
       const sessionId = socket.data.sessionId;
+
+      clearTaskRuntimeState(taskId);
 
       await prisma.task.update({
         where: { id: taskId },
@@ -481,6 +493,14 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
       if (session.status === 'completed') {
         socket.emit('error', { message: 'Session is already completed' });
         return;
+      }
+
+      const sessionTasks = await prisma.task.findMany({
+        where: { sessionId },
+        select: { id: true },
+      });
+      for (const task of sessionTasks) {
+        clearTaskRuntimeState(task.id);
       }
 
       // Update session status
@@ -524,7 +544,7 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
       return;
     }
 
-    scheduleParticipantRemoval(sessionId, participantId, io, prisma, timerMap, revealedTasks);
+    scheduleParticipantRemoval(sessionId, participantId, io, prisma);
   });
 }
 
@@ -533,8 +553,6 @@ function scheduleParticipantRemoval(
   participantId: string,
   io: Server,
   prisma: PrismaClient,
-  timerMap: Map<string, NodeJS.Timeout>,
-  revealedTasks: Set<string>,
 ): void {
   cancelPendingDisconnect(participantId);
 
@@ -552,8 +570,6 @@ function scheduleParticipantRemoval(
       participantId,
       io,
       prisma,
-      timerMap,
-      revealedTasks,
     );
   }, DISCONNECT_GRACE_PERIOD_MS);
 
@@ -565,8 +581,6 @@ async function removeParticipantIfStillDisconnected(
   participantId: string,
   io: Server,
   prisma: PrismaClient,
-  timerMap: Map<string, NodeJS.Timeout>,
-  revealedTasks: Set<string>,
 ): Promise<void> {
   if (hasActiveSockets(participantId)) {
     return;
@@ -591,11 +605,13 @@ async function removeParticipantIfStillDisconnected(
     // Check if there's active voting and update counts
     const session = await prisma.session.findUnique({
       where: { id: sessionId },
-      include: { tasks: { where: { status: 'voting' } } },
     });
 
-    if (session && session.tasks.length > 0) {
-      const currentTask = session.tasks[0];
+    const currentTask = session?.currentTaskId
+      ? await prisma.task.findUnique({ where: { id: session.currentTaskId } })
+      : null;
+
+    if (currentTask && currentTask.status === 'voting') {
       const votes = await prisma.vote.findMany({ where: { taskId: currentTask.id } });
       const activeParticipants = await getActiveParticipants(sessionId, prisma);
 
@@ -610,12 +626,7 @@ async function removeParticipantIfStillDisconnected(
       // Check if all remaining participants voted
       if (votes.length === activeParticipants.length && activeParticipants.length > 0) {
         logger.info(`[WS] All remaining participants voted after disconnect, revealing votes`);
-        const timer = timerMap.get(currentTask.id);
-        if (timer) {
-          clearInterval(timer);
-          timerMap.delete(currentTask.id);
-        }
-        revealVotes(sessionId, currentTask.id, prisma, io, revealedTasks);
+        await revealVotes(sessionId, currentTask.id, prisma, io);
       }
     }
   } catch (error) {
@@ -696,12 +707,21 @@ async function cleanupInactiveParticipants(sessionId: string, io: Server, prisma
   }
 }
 
-async function revealVotes(sessionId: string, taskId: string, prismaClient: PrismaClient, io: Server, revealedTasks?: Set<string>) {
+async function revealVotes(sessionId: string, taskId: string, prismaClient: PrismaClient, io: Server) {
   logger.info(`[WS] Revealng votes for task ${taskId}`);
 
-  // Mark task as revealed to prevent stale timer updates
-  if (revealedTasks) {
-    revealedTasks.add(taskId);
+  stopTaskTimer(taskId);
+
+  // Claim the reveal in the database first so concurrent triggers emit once.
+  const claimed = await prismaClient.task.updateMany({
+    where: { id: taskId, revealedAt: null },
+    data: { revealedAt: new Date() },
+  });
+
+  revealedTasks.add(taskId);
+
+  if (claimed.count === 0) {
+    return;
   }
 
   const votes = await prismaClient.vote.findMany({
