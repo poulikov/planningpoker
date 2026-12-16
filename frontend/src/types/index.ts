@@ -98,3 +98,12 @@ export interface VotingState {
   votesCount: number;
   participantsCount: number;
 }
+
+export interface VotingStartedEvent {
+  taskId: string;
+  timeout: number;
+  participantsCount?: number;
+  isRejoin?: boolean;
+  currentVotes?: Array<{ participantId: string; value?: string }>;
+  myVote?: string | null;
+}

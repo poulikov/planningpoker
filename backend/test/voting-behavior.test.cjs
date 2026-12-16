@@ -580,6 +580,233 @@ test('rejoin receives voting_started for session.currentTaskId rather than an ol
   assert.equal(typeof storedOlder.revealedAt, 'string');
 });
 
+function assertHiddenVoteRefs(votes, participantIds) {
+  assert.ok(Array.isArray(votes), 'vote list is not an array');
+  assert.deepEqual(
+    votes.map((vote) => vote.participantId).sort(),
+    [...participantIds].sort(),
+  );
+  for (const vote of votes) {
+    assert.deepEqual(
+      Object.keys(vote).sort(),
+      ['participantId'],
+      `hidden vote leaked fields: ${JSON.stringify(vote)}`,
+    );
+  }
+}
+
+async function joinNamed(socket, session, name, clientId, authorId) {
+  const confirmed = waitForEvent(socket, 'join_confirmed');
+  joinSession(socket, {
+    sessionId: session.id,
+    participantName: name,
+    participantId: clientId,
+    ...(authorId ? { authorId } : {}),
+  });
+  return confirmed;
+}
+
+test('before reveal GET /api/votes/task/:taskId returns only participantIds', async (t) => {
+  const server = await startTestServer();
+  const sockets = [];
+  t.after(async () => {
+    await Promise.all(sockets.map((socket) => closeSocket(socket)));
+    await server.stop();
+  });
+
+  const authorId = `author-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const guestId = `guest-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const session = await createSession(server.baseUrl, {
+    name: 'Hidden REST votes',
+    authorId,
+    votingTimeout: 60,
+  });
+
+  const author = await connectSocket(server.baseUrl);
+  const guest = await connectSocket(server.baseUrl);
+  sockets.push(author, guest);
+
+  const authorJoin = await joinNamed(author, session, 'Author', authorId, authorId);
+  const guestJoin = await joinNamed(guest, session, 'Guest', guestId);
+  const task = await createTask(author, session, 'Hidden REST task');
+  const guestVoting = waitForEvent(guest, 'voting_started');
+  await startVoting(author, session, task.id);
+  await guestVoting;
+  await submitVote(author, task.id, '13');
+
+  const votes = await getJson(`${server.baseUrl}/api/votes/task/${task.id}`);
+  assertHiddenVoteRefs(votes, [authorJoin.participantId]);
+  assert.equal(JSON.stringify(votes).includes(JSON.stringify('13')), false);
+  assert.equal(
+    votes.some((vote) => vote.participantId === guestJoin.participantId),
+    false,
+  );
+
+  const missing = await fetch(`${server.baseUrl}/api/votes/task/${crypto.randomUUID()}`);
+  assert.equal(missing.status, 404);
+});
+
+test('before reveal voting_started.currentVotes sent to another participant omits vote values', async (t) => {
+  const server = await startTestServer();
+  const sockets = [];
+  t.after(async () => {
+    await Promise.all(sockets.map((socket) => closeSocket(socket)));
+    await server.stop();
+  });
+
+  const authorId = `author-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const guestId = `guest-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const observerId = `observer-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const session = await createSession(server.baseUrl, {
+    name: 'Hidden socket votes',
+    authorId,
+    votingTimeout: 60,
+  });
+
+  const author = await connectSocket(server.baseUrl);
+  const guest = await connectSocket(server.baseUrl);
+  sockets.push(author, guest);
+
+  const authorJoin = await joinNamed(author, session, 'Author', authorId, authorId);
+  await joinNamed(guest, session, 'Guest', guestId);
+  const task = await createTask(author, session, 'Hidden socket task');
+  const guestVoting = waitForEvent(guest, 'voting_started');
+  await startVoting(author, session, task.id);
+  await guestVoting;
+  await submitVote(author, task.id, '13');
+
+  const observer = await connectSocket(server.baseUrl);
+  sockets.push(observer);
+  const observerVoting = waitForEvent(observer, 'voting_started');
+  await joinNamed(observer, session, 'Observer', observerId);
+  const voting = await observerVoting;
+
+  assert.equal(voting.taskId, task.id);
+  assert.equal(voting.isRejoin, true);
+  assert.equal(voting.myVote ?? null, null);
+  assertHiddenVoteRefs(voting.currentVotes, [authorJoin.participantId]);
+  assert.equal(JSON.stringify(voting.currentVotes).includes(JSON.stringify('13')), false);
+  assert.equal(JSON.stringify(voting).includes('"value"'), false);
+});
+
+test('rejoining participant receives myVote while other vote values stay hidden', async (t) => {
+  const server = await startTestServer();
+  const sockets = [];
+  t.after(async () => {
+    await Promise.all(sockets.map((socket) => closeSocket(socket)));
+    await server.stop();
+  });
+
+  const authorId = `author-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const guestId = `guest-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const observerId = `observer-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const session = await createSession(server.baseUrl, {
+    name: 'Rejoin restores myVote',
+    authorId,
+    votingTimeout: 60,
+  });
+
+  const author = await connectSocket(server.baseUrl);
+  const guest = await connectSocket(server.baseUrl);
+  const observer = await connectSocket(server.baseUrl);
+  sockets.push(author, guest, observer);
+
+  const authorJoin = await joinNamed(author, session, 'Author', authorId, authorId);
+  const guestJoin = await joinNamed(guest, session, 'Guest', guestId);
+  await joinNamed(observer, session, 'Observer', observerId);
+
+  const task = await createTask(author, session, 'Restore own card');
+  const guestVoting = waitForEvent(guest, 'voting_started');
+  const observerVoting = waitForEvent(observer, 'voting_started');
+  await startVoting(author, session, task.id);
+  await guestVoting;
+  await observerVoting;
+
+  await submitVote(author, task.id, '3');
+  await submitVote(guest, task.id, '8');
+
+  await closeSocket(guest);
+  const rejoined = await connectSocket(server.baseUrl);
+  sockets.push(rejoined);
+  const rejoinVoting = waitForEvent(rejoined, 'voting_started');
+  const rejoinConfirmed = waitForEvent(rejoined, 'join_confirmed');
+  joinSession(rejoined, {
+    sessionId: session.id,
+    participantName: 'Guest',
+    participantId: guestId,
+  });
+
+  const voting = await rejoinVoting;
+  const confirmed = await rejoinConfirmed;
+  assert.equal(confirmed.participantId, guestJoin.participantId);
+  assert.equal(voting.taskId, task.id);
+  assert.equal(voting.myVote, '8');
+  assertHiddenVoteRefs(voting.currentVotes, [
+    authorJoin.participantId,
+    guestJoin.participantId,
+  ]);
+  assert.equal(JSON.stringify(voting.currentVotes).includes(JSON.stringify('3')), false);
+  assert.equal(JSON.stringify(voting.currentVotes).includes(JSON.stringify('8')), false);
+  assert.equal(JSON.stringify(voting.currentVotes).includes('"value"'), false);
+});
+
+test('after reveal GET /api/votes/task/:taskId returns vote values', async (t) => {
+  const server = await startTestServer();
+  const sockets = [];
+  t.after(async () => {
+    await Promise.all(sockets.map((socket) => closeSocket(socket)));
+    await server.stop();
+  });
+
+  const authorId = `author-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const guestId = `guest-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const session = await createSession(server.baseUrl, {
+    name: 'Revealed REST votes',
+    authorId,
+    votingTimeout: 60,
+  });
+
+  const author = await connectSocket(server.baseUrl);
+  const guest = await connectSocket(server.baseUrl);
+  sockets.push(author, guest);
+
+  const authorJoin = await joinNamed(author, session, 'Author', authorId, authorId);
+  const guestJoin = await joinNamed(guest, session, 'Guest', guestId);
+  const task = await createTask(author, session, 'Revealed REST task');
+  const guestVoting = waitForEvent(guest, 'voting_started');
+  await startVoting(author, session, task.id);
+  await guestVoting;
+
+  const revealed = trackEvents(author, 'votes_revealed');
+  await submitVote(author, task.id, '5');
+  await submitVote(guest, task.id, '8');
+  await waitUntil(
+    () => revealed.length > 0,
+    3000,
+    'votes_revealed was not emitted',
+  );
+
+  const votes = await getJson(`${server.baseUrl}/api/votes/task/${task.id}`);
+  const values = new Map(votes.map((vote) => [vote.participantId, vote.value]));
+  assert.equal(values.get(authorJoin.participantId), '5');
+  assert.equal(values.get(guestJoin.participantId), '8');
+});
+
+async function readStoredVoteValue(taskId, participantId) {
+  const { PrismaClient } = require('@prisma/client');
+  const prisma = new PrismaClient();
+  try {
+    const vote = await prisma.vote.findUnique({
+      where: {
+        taskId_participantId: { taskId, participantId },
+      },
+    });
+    return vote ? vote.value : null;
+  } finally {
+    await prisma.$disconnect();
+  }
+}
+
 async function assertParticipantAndVote(baseUrl, sessionId, taskId, participantId, value) {
   const session = await getJson(`${baseUrl}/api/sessions/${sessionId}`);
   const votes = await getJson(`${baseUrl}/api/votes/task/${taskId}`);
@@ -588,9 +815,10 @@ async function assertParticipantAndVote(baseUrl, sessionId, taskId, participantI
     true,
     `participant ${participantId} missing from session`,
   );
-  assert.equal(
-    votes.some((vote) => vote.participantId === participantId && vote.value === value),
-    true,
-    `vote ${value} for ${participantId} missing`,
-  );
+  const vote = votes.find((item) => item.participantId === participantId);
+  assert.ok(vote, `vote for ${participantId} missing`);
+  const visibleValue = Object.prototype.hasOwnProperty.call(vote, 'value')
+    ? vote.value
+    : await readStoredVoteValue(taskId, participantId);
+  assert.equal(visibleValue, value, `vote ${value} for ${participantId} missing`);
 }
