@@ -6,8 +6,78 @@ import { logger } from '../utils/logger';
 // Inactivity timeout: 2 minutes
 const INACTIVITY_TIMEOUT = 2 * 60 * 1000;
 
+// How long a participant with no sockets stays in the session.
+// Page refresh reconnects inside this window; a closed tab is removed after it.
+const DEFAULT_DISCONNECT_GRACE_PERIOD_MS = 15000;
+
+function readDisconnectGracePeriodMs(): number {
+  const raw = process.env.DISCONNECT_GRACE_PERIOD_MS;
+  if (raw === undefined || raw.trim() === '') {
+    return DEFAULT_DISCONNECT_GRACE_PERIOD_MS;
+  }
+
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    return DEFAULT_DISCONNECT_GRACE_PERIOD_MS;
+  }
+
+  return parsed;
+}
+
+const DISCONNECT_GRACE_PERIOD_MS = readDisconnectGracePeriodMs();
+
 // Track last activity for each participant
 const lastActivityMap = new Map<string, Date>();
+
+// participantId -> socket ids still connected for that participant
+const participantSockets = new Map<string, Set<string>>();
+
+// participantId -> grace-period timer waiting to remove a fully disconnected participant
+const pendingDisconnectTimers = new Map<string, NodeJS.Timeout>();
+
+function registerParticipantSocket(participantId: string, socketId: string): void {
+  let sockets = participantSockets.get(participantId);
+  if (!sockets) {
+    sockets = new Set<string>();
+    participantSockets.set(participantId, sockets);
+  }
+  sockets.add(socketId);
+}
+
+// Returns true when this participant still has at least one other live socket.
+function unregisterParticipantSocket(participantId: string, socketId: string): boolean {
+  const sockets = participantSockets.get(participantId);
+  if (!sockets) {
+    return false;
+  }
+
+  sockets.delete(socketId);
+  if (sockets.size > 0) {
+    return true;
+  }
+
+  participantSockets.delete(participantId);
+  return false;
+}
+
+function hasActiveSockets(participantId: string): boolean {
+  const sockets = participantSockets.get(participantId);
+  return sockets !== undefined && sockets.size > 0;
+}
+
+function cancelPendingDisconnect(participantId: string): void {
+  const timer = pendingDisconnectTimers.get(participantId);
+  if (!timer) {
+    return;
+  }
+  clearTimeout(timer);
+  pendingDisconnectTimers.delete(participantId);
+}
+
+function clearParticipantConnectionState(participantId: string): void {
+  cancelPendingDisconnect(participantId);
+  participantSockets.delete(participantId);
+}
 
 export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaClient) {
   const timerMap = new Map<string, NodeJS.Timeout>();
@@ -89,6 +159,9 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
       socket.data.participantId = participant.id;
       socket.data.participantName = participantName;
       socket.data.isAuthor = isAuthor;
+
+      registerParticipantSocket(participant.id, socket.id);
+      cancelPendingDisconnect(participant.id);
 
       io.to(sessionId).emit('participant_joined', participant);
 
@@ -439,68 +512,130 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
     }
   });
 
-  socket.on('disconnect', async () => {
+  socket.on('disconnect', () => {
     const sessionId = socket.data.sessionId;
     const participantId = socket.data.participantId;
 
-    if (sessionId && participantId) {
-      try {
-        // Delete participant's votes first (to not block voting)
-        await prisma.vote.deleteMany({
-          where: { participantId }
-        });
-        
-        // Remove participant
-        await prisma.participant.delete({
-          where: { id: participantId }
-        });
-        
-        logger.info(`Participant ${participantId} and their votes removed from session ${sessionId}`);
-        
-        // Check if there's active voting and update counts
-        const session = await prisma.session.findUnique({
-          where: { id: sessionId },
-          include: { tasks: { where: { status: 'voting' } } }
-        });
-        
-        if (session && session.tasks.length > 0) {
-          const currentTask = session.tasks[0];
-          const votes = await prisma.vote.findMany({ where: { taskId: currentTask.id } });
-          const activeParticipants = await getActiveParticipants(sessionId, prisma);
-          
-          // Notify about updated vote count
-          io.to(sessionId).emit('vote_received', {
-            taskId: currentTask.id,
-            participantId,
-            votesCount: votes.length,
-            participantsCount: activeParticipants.length,
-          });
-          
-          // Check if all remaining participants voted
-          if (votes.length === activeParticipants.length && activeParticipants.length > 0) {
-            logger.info(`[WS] All remaining participants voted after disconnect, revealing votes`);
-            const timer = timerMap.get(currentTask.id);
-            if (timer) {
-              clearInterval(timer);
-              timerMap.delete(currentTask.id);
-            }
-            revealVotes(sessionId, currentTask.id, prisma, io, revealedTasks);
-          }
-        }
-      } catch (error) {
-        logger.warn(`Error removing participant ${participantId}:`, error);
-      }
-      
-      lastActivityMap.delete(participantId);
-      
-      // Notify others that participant left
-      io.to(sessionId).emit('participant_left', { participantId });
-      
-      // Update participants list for everyone
-      const activeParticipants = await getActiveParticipants(sessionId, prisma);
-      io.to(sessionId).emit('participants_updated', activeParticipants);
+    if (!sessionId || !participantId) {
+      return;
     }
+
+    if (unregisterParticipantSocket(participantId, socket.id)) {
+      return;
+    }
+
+    scheduleParticipantRemoval(sessionId, participantId, io, prisma, timerMap, revealedTasks);
   });
+}
+
+function scheduleParticipantRemoval(
+  sessionId: string,
+  participantId: string,
+  io: Server,
+  prisma: PrismaClient,
+  timerMap: Map<string, NodeJS.Timeout>,
+  revealedTasks: Set<string>,
+): void {
+  cancelPendingDisconnect(participantId);
+
+  const timer = setTimeout(() => {
+    if (pendingDisconnectTimers.get(participantId) !== timer) {
+      return;
+    }
+    pendingDisconnectTimers.delete(participantId);
+    if (hasActiveSockets(participantId)) {
+      return;
+    }
+
+    void removeParticipantIfStillDisconnected(
+      sessionId,
+      participantId,
+      io,
+      prisma,
+      timerMap,
+      revealedTasks,
+    );
+  }, DISCONNECT_GRACE_PERIOD_MS);
+
+  pendingDisconnectTimers.set(participantId, timer);
+}
+
+async function removeParticipantIfStillDisconnected(
+  sessionId: string,
+  participantId: string,
+  io: Server,
+  prisma: PrismaClient,
+  timerMap: Map<string, NodeJS.Timeout>,
+  revealedTasks: Set<string>,
+): Promise<void> {
+  if (hasActiveSockets(participantId)) {
+    return;
+  }
+
+  try {
+    // Delete participant's votes first (to not block voting)
+    await prisma.vote.deleteMany({
+      where: { participantId },
+    });
+
+    try {
+      await prisma.participant.delete({
+        where: { id: participantId },
+      });
+      logger.info(`Participant ${participantId} and their votes removed from session ${sessionId}`);
+    } catch (error) {
+      // Row may already have been removed by inactivity cleanup
+      logger.warn(`Error removing participant ${participantId}:`, error);
+    }
+
+    // Check if there's active voting and update counts
+    const session = await prisma.session.findUnique({
+      where: { id: sessionId },
+      include: { tasks: { where: { status: 'voting' } } },
+    });
+
+    if (session && session.tasks.length > 0) {
+      const currentTask = session.tasks[0];
+      const votes = await prisma.vote.findMany({ where: { taskId: currentTask.id } });
+      const activeParticipants = await getActiveParticipants(sessionId, prisma);
+
+      // Notify about updated vote count
+      io.to(sessionId).emit('vote_received', {
+        taskId: currentTask.id,
+        participantId,
+        votesCount: votes.length,
+        participantsCount: activeParticipants.length,
+      });
+
+      // Check if all remaining participants voted
+      if (votes.length === activeParticipants.length && activeParticipants.length > 0) {
+        logger.info(`[WS] All remaining participants voted after disconnect, revealing votes`);
+        const timer = timerMap.get(currentTask.id);
+        if (timer) {
+          clearInterval(timer);
+          timerMap.delete(currentTask.id);
+        }
+        revealVotes(sessionId, currentTask.id, prisma, io, revealedTasks);
+      }
+    }
+  } catch (error) {
+    logger.warn(`Error removing participant ${participantId}:`, error);
+  }
+
+  if (hasActiveSockets(participantId)) {
+    return;
+  }
+
+  lastActivityMap.delete(participantId);
+  participantSockets.delete(participantId);
+  cancelPendingDisconnect(participantId);
+
+  // Notify others that participant left
+  io.to(sessionId).emit('participant_left', { participantId });
+
+  // Update participants list for everyone
+  const activeParticipants = await getActiveParticipants(sessionId, prisma);
+  io.to(sessionId).emit('participants_updated', activeParticipants);
 }
 
 // Helper function to get active participants (not timed out)
@@ -547,8 +682,9 @@ async function cleanupInactiveParticipants(sessionId: string, io: Server, prisma
         // Notify others
         io.to(sessionId).emit('participant_left', { participantId: participant.id });
         
-        // Clean up from activity map
+        // Clean up from activity map and any sockets / grace timers for this row
         lastActivityMap.delete(participant.id);
+        clearParticipantConnectionState(participant.id);
       }
       
       // Send updated participants list
