@@ -46,5 +46,7 @@ COPY --from=builder /app/dist ./dist
 # Expose port
 EXPOSE 3001
 
-# Start the application (with db push for PostgreSQL to handle schema changes)
-CMD sh -c "npx prisma db push --accept-data-loss && npm start"
+# Apply committed migrations, then start the application.
+# Existing databases created with `db push` must be baselined first:
+# npx prisma migrate resolve --applied 20261216180000_init
+CMD sh -c "npx prisma migrate deploy && npm start"
