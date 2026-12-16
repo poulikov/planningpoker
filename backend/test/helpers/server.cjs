@@ -54,8 +54,10 @@ async function stopChild(child) {
 /**
  * Start the built backend (`dist/index.js`) on an ephemeral port.
  * Requires DATABASE_URL and a prior `npm run build`.
+ * `options.env` overrides environment variables for this server only
+ * (for example DISCONNECT_GRACE_PERIOD_MS in behavioral tests).
  */
-async function startTestServer() {
+async function startTestServer(options = {}) {
   if (!process.env.DATABASE_URL) {
     throw new Error('Set DATABASE_URL to a disposable test database');
   }
@@ -71,6 +73,7 @@ async function startTestServer() {
       ...process.env,
       PORT: String(port),
       NODE_ENV: 'development',
+      ...(options.env || {}),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
