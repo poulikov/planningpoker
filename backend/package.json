@@ -11,7 +11,8 @@
     "prisma:migrate": "prisma migrate dev",
     "prisma:push": "prisma db push",
     "prisma:studio": "prisma studio",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "test": "node --test test/*.test.cjs"
   },
   "keywords": [
     "planning",
@@ -38,6 +39,7 @@
     "@typescript-eslint/parser": "^8.72.2",
     "eslint": "^10.17.0",
     "prisma": "^5.9.1",
+    "socket.io-client": "^4.7.5",
     "tsx": "^4.22.4",
     "typescript": "^5.3.3"
   },
