@@ -330,6 +330,256 @@ test('a disconnect without reconnect removes the participant and vote after the 
   );
 });
 
+async function createTask(author, session, title) {
+  const created = waitForEvent(author, 'task_added');
+  author.emit('create_task', {
+    sessionId: session.id,
+    title,
+    description: title,
+  });
+  const task = await created;
+  assert.equal(task.title, title);
+  assert.equal(task.status, 'pending');
+  return task;
+}
+
+async function startVoting(author, session, taskId) {
+  const started = waitForEvent(author, 'voting_started');
+  author.emit('start_voting', { sessionId: session.id, taskId });
+  const payload = await started;
+  assert.equal(payload.taskId, taskId);
+  return payload;
+}
+
+async function waitUntil(predicate, timeoutMs, message) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate() && Date.now() < deadline) {
+    await sleep(30);
+  }
+  assert.equal(predicate(), true, message);
+}
+
+test('last vote from a participant who did not start the timer reveals once, persists revealedAt, and stops the timer', async (t) => {
+  const server = await startTestServer();
+  const sockets = [];
+  t.after(async () => {
+    await Promise.all(sockets.map((socket) => closeSocket(socket)));
+    await server.stop();
+  });
+
+  const authorId = `author-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const guestId = `guest-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const session = await createSession(server.baseUrl, {
+    name: 'Final vote stops timer',
+    authorId,
+    votingTimeout: 30,
+  });
+
+  const author = await connectSocket(server.baseUrl);
+  const guest = await connectSocket(server.baseUrl);
+  sockets.push(author, guest);
+
+  const authorConfirmed = waitForEvent(author, 'join_confirmed');
+  joinSession(author, {
+    sessionId: session.id,
+    participantName: 'Author',
+    participantId: authorId,
+    authorId,
+  });
+  await authorConfirmed;
+
+  const guestConfirmed = waitForEvent(guest, 'join_confirmed');
+  joinSession(guest, {
+    sessionId: session.id,
+    participantName: 'Guest',
+    participantId: guestId,
+  });
+  await guestConfirmed;
+
+  const task = await createTask(author, session, 'Last vote reveals');
+  const guestVoting = waitForEvent(guest, 'voting_started');
+  await startVoting(author, session, task.id);
+  await guestVoting;
+
+  const authorRevealed = trackEvents(author, 'votes_revealed');
+  const guestRevealed = trackEvents(guest, 'votes_revealed');
+  const authorTicks = trackEvents(author, 'timer_updated');
+  const guestTicks = trackEvents(guest, 'timer_updated');
+
+  await submitVote(author, task.id, '5');
+  await submitVote(guest, task.id, '8');
+
+  await waitUntil(
+    () => authorRevealed.length > 0 && guestRevealed.length > 0,
+    3000,
+    'votes_revealed was not emitted after the final vote',
+  );
+  assert.equal(authorRevealed.length, 1);
+  assert.equal(guestRevealed.length, 1);
+  assert.equal(authorRevealed[0].taskId, task.id);
+  assert.equal(guestRevealed[0].taskId, task.id);
+
+  const authorTicksAtReveal = authorTicks.length;
+  const guestTicksAtReveal = guestTicks.length;
+  await sleep(2500);
+  assert.equal(
+    authorTicks.length,
+    authorTicksAtReveal,
+    'timer_updated kept arriving for the author after votes_revealed',
+  );
+  assert.equal(
+    guestTicks.length,
+    guestTicksAtReveal,
+    'timer_updated kept arriving for the guest after votes_revealed',
+  );
+  assert.equal(authorRevealed.length, 1, 'votes_revealed was emitted more than once');
+  assert.equal(guestRevealed.length, 1, 'votes_revealed was emitted more than once');
+
+  const tasks = await getJson(`${server.baseUrl}/api/tasks/${session.id}`);
+  const stored = tasks.find((item) => item.id === task.id);
+  assert.equal(typeof stored.revealedAt, 'string');
+  assert.ok(!Number.isNaN(Date.parse(stored.revealedAt)), 'revealedAt is not a timestamp');
+});
+
+test('starting a second task stops the first timer and returns the unrevealed task to pending', async (t) => {
+  const server = await startTestServer();
+  const sockets = [];
+  t.after(async () => {
+    await Promise.all(sockets.map((socket) => closeSocket(socket)));
+    await server.stop();
+  });
+
+  const authorId = `author-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const session = await createSession(server.baseUrl, {
+    name: 'Switch task stops previous timer',
+    authorId,
+    votingTimeout: 30,
+  });
+
+  const author = await connectSocket(server.baseUrl);
+  sockets.push(author);
+  const authorConfirmed = waitForEvent(author, 'join_confirmed');
+  joinSession(author, {
+    sessionId: session.id,
+    participantName: 'Author',
+    participantId: authorId,
+    authorId,
+  });
+  await authorConfirmed;
+
+  const first = await createTask(author, session, 'First task');
+  const second = await createTask(author, session, 'Second task');
+  const ticks = trackEvents(author, 'timer_updated');
+  await startVoting(author, session, first.id);
+
+  await waitUntil(
+    () => ticks.some((tick) => tick.taskId === first.id),
+    5000,
+    'the first task never emitted timer_updated',
+  );
+
+  await startVoting(author, session, second.id);
+  const firstTicksAfterSwitch = ticks.filter((tick) => tick.taskId === first.id).length;
+  await sleep(2500);
+
+  assert.equal(
+    ticks.filter((tick) => tick.taskId === first.id).length,
+    firstTicksAfterSwitch,
+    'the first task kept emitting timer_updated after voting moved on',
+  );
+  assert.ok(
+    ticks.some((tick) => tick.taskId === second.id),
+    'the second task did not emit timer_updated',
+  );
+
+  const sessionState = await getJson(`${server.baseUrl}/api/sessions/${session.id}`);
+  const storedFirst = sessionState.tasks.find((task) => task.id === first.id);
+  const storedSecond = sessionState.tasks.find((task) => task.id === second.id);
+  assert.equal(sessionState.currentTaskId, second.id);
+  assert.equal(storedFirst.status, 'pending');
+  assert.equal(storedFirst.revealedAt ?? null, null);
+  assert.equal(storedSecond.status, 'voting');
+});
+
+test('rejoin receives voting_started for session.currentTaskId rather than an older voting task', async (t) => {
+  const server = await startTestServer();
+  const sockets = [];
+  t.after(async () => {
+    await Promise.all(sockets.map((socket) => closeSocket(socket)));
+    await server.stop();
+  });
+
+  const authorId = `author-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const guestId = `guest-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const session = await createSession(server.baseUrl, {
+    name: 'Rejoin follows currentTaskId',
+    authorId,
+    votingTimeout: 30,
+  });
+
+  const author = await connectSocket(server.baseUrl);
+  const guest = await connectSocket(server.baseUrl);
+  sockets.push(author, guest);
+
+  const authorConfirmed = waitForEvent(author, 'join_confirmed');
+  joinSession(author, {
+    sessionId: session.id,
+    participantName: 'Author',
+    participantId: authorId,
+    authorId,
+  });
+  await authorConfirmed;
+
+  const guestConfirmed = waitForEvent(guest, 'join_confirmed');
+  joinSession(guest, {
+    sessionId: session.id,
+    participantName: 'Guest',
+    participantId: guestId,
+  });
+  await guestConfirmed;
+
+  const older = await createTask(author, session, 'Older task');
+  const guestVoting = waitForEvent(guest, 'voting_started');
+  await startVoting(author, session, older.id);
+  await guestVoting;
+
+  const revealed = trackEvents(author, 'votes_revealed');
+  await submitVote(author, older.id, '3');
+  await submitVote(guest, older.id, '5');
+  await waitUntil(
+    () => revealed.length > 0,
+    3000,
+    'votes were not revealed on the older task',
+  );
+
+  const current = await createTask(author, session, 'Current task');
+  const guestCurrent = waitForEvent(guest, 'voting_started');
+  await startVoting(author, session, current.id);
+  await guestCurrent;
+
+  await closeSocket(guest);
+  const rejoined = await connectSocket(server.baseUrl);
+  sockets.push(rejoined);
+  const rejoinVoting = waitForEvent(rejoined, 'voting_started');
+  const rejoinConfirmed = waitForEvent(rejoined, 'join_confirmed');
+  joinSession(rejoined, {
+    sessionId: session.id,
+    participantName: 'Guest',
+    participantId: guestId,
+  });
+
+  const voting = await rejoinVoting;
+  await rejoinConfirmed;
+
+  const sessionState = await getJson(`${server.baseUrl}/api/sessions/${session.id}`);
+  const storedOlder = sessionState.tasks.find((task) => task.id === older.id);
+  assert.equal(sessionState.currentTaskId, current.id);
+  assert.equal(voting.taskId, sessionState.currentTaskId);
+  assert.notEqual(voting.taskId, older.id);
+  assert.equal(storedOlder.status, 'voting', 'a revealed task stays voting until it is completed');
+  assert.equal(typeof storedOlder.revealedAt, 'string');
+});
+
 async function assertParticipantAndVote(baseUrl, sessionId, taskId, participantId, value) {
   const session = await getJson(`${baseUrl}/api/sessions/${sessionId}`);
   const votes = await getJson(`${baseUrl}/api/votes/task/${taskId}`);
