@@ -1,5 +1,6 @@
 import { useSessionStore } from '../store/sessionStore';
 import { Vote } from '../types';
+import { getParticipantInitial } from '../lib/participantInitial';
 import { cn } from '../lib/utils';
 
 interface ParticipantsListProps {
@@ -49,7 +50,7 @@ export const ParticipantsList = ({ votes }: ParticipantsListProps) => {
                 className="flex items-center gap-3 p-3 bg-white rounded-xl shadow-md border border-gray-100"
               >
                 <div className="w-10 h-10 rounded-full bg-gradient-to-br from-primary-100 to-primary-200 text-primary-700 flex items-center justify-center font-semibold text-lg">
-                  {participant.name[0].toUpperCase()}
+                  {getParticipantInitial(participant.name)}
                 </div>
                 <div className="flex-1 min-w-0">
                   <p className="font-medium text-gray-900 truncate">{participant.name}</p>

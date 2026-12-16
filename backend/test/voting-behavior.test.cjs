@@ -1505,3 +1505,98 @@ test('the session creator receives isAuthor and can create, start voting, and co
   assert.equal(storedTask.title, 'Author task');
   assert.equal(storedTask.status, 'voting');
 });
+
+async function assertJoinRejected(t, participantName, expectedMessage) {
+  const server = await startTestServer();
+  const sockets = [];
+  t.after(async () => {
+    await Promise.all(sockets.map((socket) => closeSocket(socket)));
+    await server.stop();
+  });
+
+  const authorId = `author-name-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const session = await createSession(server.baseUrl, {
+    name: 'Reject blank participant name',
+    authorId,
+  });
+
+  const socket = await connectSocket(server.baseUrl);
+  sockets.push(socket);
+
+  let confirmed = false;
+  socket.on('join_confirmed', () => {
+    confirmed = true;
+  });
+
+  const errorPromise = waitForSocketError(socket);
+  joinSession(socket, {
+    sessionId: session.id,
+    participantName,
+    participantId: `client-name-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+  });
+
+  const error = await errorPromise;
+  assert.equal(error?.message, expectedMessage);
+  await sleep(150);
+  assert.equal(confirmed, false, 'join_confirmed must not be emitted for an invalid name');
+
+  const stored = await getJson(`${server.baseUrl}/api/sessions/${session.id}`);
+  assert.equal(stored.participants.length, 0);
+}
+
+test('join_session with an empty name emits error and creates no participant', async (t) => {
+  await assertJoinRejected(t, '', 'Participant name is required');
+});
+
+test('join_session with a whitespace-only name emits error and creates no participant', async (t) => {
+  await assertJoinRejected(t, '   ', 'Participant name is required');
+});
+
+test('join_session with a 51-character name emits error and creates no participant', async (t) => {
+  await assertJoinRejected(
+    t,
+    'A'.repeat(51),
+    'Participant name must be at most 50 characters',
+  );
+});
+
+test('join_session with a padded name stores and returns the trimmed name', async (t) => {
+  const server = await startTestServer();
+  const sockets = [];
+  t.after(async () => {
+    await Promise.all(sockets.map((socket) => closeSocket(socket)));
+    await server.stop();
+  });
+
+  const authorId = `author-trim-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const session = await createSession(server.baseUrl, {
+    name: 'Trim participant name',
+    authorId,
+  });
+
+  const socket = await connectSocket(server.baseUrl);
+  sockets.push(socket);
+
+  const joined = waitForEvent(socket, 'participant_joined');
+  const updated = waitForEvent(socket, 'participants_updated');
+  const confirmed = waitForEvent(socket, 'join_confirmed');
+  joinSession(socket, {
+    sessionId: session.id,
+    participantName: '  Alice  ',
+    participantId: `client-trim-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+    authorId,
+  });
+
+  const participant = await joined;
+  const participants = await updated;
+  const confirmation = await confirmed;
+  assert.equal(participant.name, 'Alice');
+  assert.equal(participants.length, 1);
+  assert.equal(participants[0].name, 'Alice');
+  assert.equal(confirmation.participantId, participant.id);
+
+  const stored = await getJson(`${server.baseUrl}/api/sessions/${session.id}`);
+  assert.equal(stored.participants.length, 1);
+  assert.equal(stored.participants[0].name, 'Alice');
+  assert.equal(stored.participants[0].id, participant.id);
+});

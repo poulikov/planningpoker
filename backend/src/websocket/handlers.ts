@@ -200,6 +200,16 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
   });
 
   socket.on('join_session', async ({ sessionId, participantName, participantId, authorId }: { sessionId: string; participantName: string; participantId?: string; authorId?: string }) => {
+    const name = typeof participantName === 'string' ? participantName.trim() : '';
+    if (!name) {
+      socket.emit('error', { message: 'Participant name is required' });
+      return;
+    }
+    if (name.length > 50) {
+      socket.emit('error', { message: 'Participant name must be at most 50 characters' });
+      return;
+    }
+
     try {
       const session = await prisma.session.findUnique({ where: { id: sessionId } });
       if (!session) {
@@ -229,17 +239,17 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
         participant = await prisma.participant.create({
           data: {
             sessionId: boundSessionId,
-            name: participantName,
+            name,
             clientId: participantId || undefined,
           },
         });
       } else {
         // Update existing participant's lastSeenAt and name (in case they changed it)
-        await prisma.participant.update({
+        participant = await prisma.participant.update({
           where: { id: participant.id },
           data: { 
             lastSeenAt: new Date(),
-            name: participantName,
+            name,
           },
         });
       }
@@ -253,7 +263,7 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
       socket.join(boundSessionId);
       socket.data.sessionId = boundSessionId;
       socket.data.participantId = participant.id;
-      socket.data.participantName = participantName;
+      socket.data.participantName = name;
       socket.data.isAuthor = isAuthor;
 
       registerParticipantSocket(participant.id, socket.id);
@@ -314,7 +324,7 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
         logger.info(`[WS] Sent voting state to reconnected participant: ${votes.length} votes`);
       }
 
-      logger.info(`Participant ${participantName} joined session ${sessionId}`);
+      logger.info(`Participant ${name} joined session ${sessionId}`);
     } catch (error) {
       logger.error('Error joining session:', error);
       socket.emit('error', { message: 'Failed to join session' });
