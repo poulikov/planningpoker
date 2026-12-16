@@ -4,6 +4,7 @@ import { Input } from './Input';
 import { Button } from './Button';
 import { useSessionStore } from '../store/sessionStore';
 import { useSocket } from '../hooks/useSocket';
+import { getParticipantInitial } from '../lib/participantInitial';
 import { generateUserId, setUserId, setUserName, getUserName } from '../lib/userId';
 
 export const SessionLobby = () => {
@@ -96,7 +97,7 @@ export const SessionLobby = () => {
               {participants.map((participant) => (
                 <div key={participant.id} className="flex items-center gap-2">
                   <div className="w-8 h-8 rounded-full bg-primary-100 text-primary-600 flex items-center justify-center font-medium">
-                    {participant.name[0].toUpperCase()}
+                    {getParticipantInitial(participant.name)}
                   </div>
                   <span className="text-sm">{participant.name}</span>
                 </div>
