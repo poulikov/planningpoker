@@ -2,6 +2,7 @@ import { Socket } from 'socket.io';
 import { Server } from 'socket.io';
 import { PrismaClient } from '@prisma/client';
 import { logger } from '../utils/logger';
+import { omitAuthorId } from '../utils/publicPayload';
 
 // Inactivity timeout: 2 minutes
 const INACTIVITY_TIMEOUT = 2 * 60 * 1000;
@@ -25,6 +26,52 @@ function readDisconnectGracePeriodMs(): number {
 }
 
 const DISCONNECT_GRACE_PERIOD_MS = readDisconnectGracePeriodMs();
+
+function authorizesBoundSession(
+  socket: Socket,
+  targetSessionId: string | undefined,
+  action: string,
+): boolean {
+  const boundSessionId = socket.data.sessionId;
+  if (
+    socket.data.isAuthor === true
+    && typeof boundSessionId === 'string'
+    && boundSessionId.length > 0
+    && targetSessionId === boundSessionId
+  ) {
+    return true;
+  }
+
+  logger.warn(`[WS] ${action} rejected: ${socket.data.participantName ?? 'unknown'} is not the author of this session`);
+  socket.emit('error', { message: `Only the session author can ${action}` });
+  return false;
+}
+
+async function authorizesTask(
+  socket: Socket,
+  prisma: PrismaClient,
+  taskId: string,
+  action: string,
+): Promise<boolean> {
+  const boundSessionId = socket.data.sessionId;
+  if (socket.data.isAuthor !== true || typeof boundSessionId !== 'string' || boundSessionId.length === 0) {
+    logger.warn(`[WS] ${action} rejected: ${socket.data.participantName ?? 'unknown'} is not the session author`);
+    socket.emit('error', { message: `Only the session author can ${action}` });
+    return false;
+  }
+
+  const task = await prisma.task.findUnique({
+    where: { id: taskId },
+    select: { sessionId: true },
+  });
+  if (!task || task.sessionId !== boundSessionId) {
+    logger.warn(`[WS] ${action} rejected: task ${taskId} is outside session ${boundSessionId}`);
+    socket.emit('error', { message: `Only the session author can ${action}` });
+    return false;
+  }
+
+  return true;
+}
 
 // Track last activity for each participant
 const lastActivityMap = new Map<string, Date>();
@@ -160,8 +207,10 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
         return;
       }
 
+      const boundSessionId = session.id;
+
       // Clean up inactive participants before joining
-      await cleanupInactiveParticipants(sessionId, io, prisma);
+      await cleanupInactiveParticipants(boundSessionId, io, prisma);
 
       let participant = null;
 
@@ -169,7 +218,7 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
       if (participantId) {
         participant = await prisma.participant.findFirst({
           where: {
-            sessionId,
+            sessionId: boundSessionId,
             clientId: participantId,
           },
         });
@@ -179,7 +228,7 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
         // Create new participant
         participant = await prisma.participant.create({
           data: {
-            sessionId,
+            sessionId: boundSessionId,
             name: participantName,
             clientId: participantId || undefined,
           },
@@ -198,11 +247,11 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
       // Track activity
       lastActivityMap.set(participant.id, new Date());
 
-      // Check if this participant is the session author
-      const isAuthor = session.authorId === participantId || session.authorId === authorId;
-      
-      socket.join(sessionId);
-      socket.data.sessionId = sessionId;
+      // The secret authorId is the only proof of authorship. participantId is a public client id.
+      const isAuthor = Boolean(authorId && authorId === session.authorId);
+
+      socket.join(boundSessionId);
+      socket.data.sessionId = boundSessionId;
       socket.data.participantId = participant.id;
       socket.data.participantName = participantName;
       socket.data.isAuthor = isAuthor;
@@ -210,13 +259,15 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
       registerParticipantSocket(participant.id, socket.id);
       cancelPendingDisconnect(participant.id);
 
-      io.to(sessionId).emit('participant_joined', participant);
+      io.to(boundSessionId).emit('participant_joined', omitAuthorId(participant));
 
-      const participants = await getActiveParticipants(sessionId, prisma);
-      io.to(sessionId).emit('participants_updated', participants);
+      const participants = await getActiveParticipants(boundSessionId, prisma);
+      io.to(boundSessionId).emit('participants_updated', participants);
 
-      // Send confirmation to the joined participant with their ID
-      socket.emit('join_confirmed', { participantId: participant.id });
+      socket.emit('join_confirmed', {
+        participantId: participant.id,
+        isAuthor: socket.data.isAuthor === true,
+      });
 
       // Resume the session's current task, not an older row that is still marked voting.
       const activeVotingTask = session.currentTaskId
@@ -254,10 +305,10 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
         // everyone who was in the room when revealVotes ran.
         if (activeVotingTask.revealedAt !== null) {
           const revealedVotes = await loadRevealedVotes(prisma, activeVotingTask.id);
-          socket.emit('votes_revealed', {
+          socket.emit('votes_revealed', omitAuthorId({
             taskId: activeVotingTask.id,
             votes: revealedVotes,
-          });
+          }));
         }
 
         logger.info(`[WS] Sent voting state to reconnected participant: ${votes.length} votes`);
@@ -272,17 +323,14 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
 
   socket.on('create_task', async ({ sessionId, title, description }: { sessionId: string; title: string; description?: string }) => {
     try {
-      // Check if the user is the session author
-      if (!socket.data.isAuthor) {
-        logger.warn(`[WS] create_task rejected: ${socket.data.participantName} is not the session author`);
-        socket.emit('error', { message: 'Only the session author can create tasks' });
+      if (!authorizesBoundSession(socket, sessionId, 'create tasks')) {
         return;
       }
 
       const task = await prisma.task.create({
         data: { sessionId, title, description },
       });
-      io.to(sessionId).emit('task_added', task);
+      io.to(sessionId).emit('task_added', omitAuthorId(task));
       logger.info(`Task ${title} created in session ${sessionId}`);
     } catch (error) {
       logger.error('Error creating task:', error);
@@ -294,13 +342,13 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
     try {
       logger.info(`[WS] ★★★ start_voting received from participant: ${socket.data.participantName} for task: ${taskId} in session: ${sessionId}`);
       
-      // Check if the user is the session author
-      if (!socket.data.isAuthor) {
-        logger.warn(`[WS] start_voting rejected: ${socket.data.participantName} is not the session author`);
-        socket.emit('error', { message: 'Only the session author can start voting' });
+      if (!authorizesBoundSession(socket, sessionId, 'start voting')) {
         return;
       }
-      
+      if (!await authorizesTask(socket, prisma, taskId, 'start voting')) {
+        return;
+      }
+
       // Clean up inactive participants before starting voting
       await cleanupInactiveParticipants(sessionId, io, prisma);
       
@@ -426,10 +474,10 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
 
   socket.on('reveal_votes', async ({ sessionId, taskId }: { sessionId: string; taskId: string }) => {
     try {
-      // Check if the user is the session author
-      if (!socket.data.isAuthor) {
-        logger.warn(`[WS] reveal_votes rejected: ${socket.data.participantName} is not the session author`);
-        socket.emit('error', { message: 'Only the session author can reveal votes' });
+      if (!authorizesBoundSession(socket, sessionId, 'reveal votes')) {
+        return;
+      }
+      if (!await authorizesTask(socket, prisma, taskId, 'reveal votes')) {
         return;
       }
 
@@ -443,10 +491,10 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
 
   socket.on('reset_voting', async ({ sessionId, taskId }: { sessionId: string; taskId: string }) => {
     try {
-      // Check if the user is the session author
-      if (!socket.data.isAuthor) {
-        logger.warn(`[WS] reset_voting rejected: ${socket.data.participantName} is not the session author`);
-        socket.emit('error', { message: 'Only the session author can reset voting' });
+      if (!authorizesBoundSession(socket, sessionId, 'reset voting')) {
+        return;
+      }
+      if (!await authorizesTask(socket, prisma, taskId, 'reset voting')) {
         return;
       }
 
@@ -474,10 +522,7 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
 
   socket.on('complete_task', async ({ taskId, storyPoints }: { taskId: string; storyPoints: string }) => {
     try {
-      // Check if the user is the session author
-      if (!socket.data.isAuthor) {
-        logger.warn(`[WS] complete_task rejected: ${socket.data.participantName} is not the session author`);
-        socket.emit('error', { message: 'Only the session author can complete tasks' });
+      if (!await authorizesTask(socket, prisma, taskId, 'complete tasks')) {
         return;
       }
 
@@ -503,10 +548,7 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
 
   socket.on('complete_session', async ({ sessionId }: { sessionId: string }) => {
     try {
-      // Check if the user is the session author
-      if (!socket.data.isAuthor) {
-        logger.warn(`[WS] complete_session rejected: ${socket.data.participantName} is not the session author`);
-        socket.emit('error', { message: 'Only the session author can complete the session' });
+      if (!authorizesBoundSession(socket, sessionId, 'complete the session')) {
         return;
       }
 
@@ -545,12 +587,12 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
       });
 
       // Notify all participants that session is completed
-      io.to(sessionId).emit('session_completed', { 
-        sessionId, 
+      io.to(sessionId).emit('session_completed', omitAuthorId({
+        sessionId,
         status: 'completed',
         completedAt: updatedSession.completedAt,
         tasks: updatedSession.tasks,
-      });
+      }));
 
       logger.info(`Session ${sessionId} completed by ${socket.data.participantName}`);
     } catch (error) {
@@ -689,8 +731,8 @@ async function getActiveParticipants(sessionId: string, prisma: PrismaClient) {
     },
     orderBy: { joinedAt: 'asc' },
   });
-  
-  return participants;
+
+  return omitAuthorId(participants);
 }
 
 // Clean up inactive participants
@@ -755,7 +797,7 @@ async function revealVotes(sessionId: string, taskId: string, prismaClient: Pris
 
   logger.info(`[WS] Emitting votes_revealed: ${votes.length} votes`);
 
-  io.to(sessionId).emit('votes_revealed', { taskId, votes });
+  io.to(sessionId).emit('votes_revealed', omitAuthorId({ taskId, votes }));
 }
 
 async function loadRevealedVotes(prismaClient: PrismaClient, taskId: string) {

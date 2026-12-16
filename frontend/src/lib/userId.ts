@@ -32,11 +32,6 @@ export function setAuthorId(sessionId: string, authorId: string): void {
   localStorage.setItem(`session_${sessionId}_authorId`, authorId);
 }
 
-export function isSessionAuthor(sessionId: string, authorId: string): boolean {
-  const savedAuthorId = getAuthorId(sessionId);
-  return savedAuthorId === authorId;
-}
-
 export function clearUserSession(sessionId: string): void {
   localStorage.removeItem(`session_${sessionId}_userId`);
   localStorage.removeItem(`session_${sessionId}_name`);

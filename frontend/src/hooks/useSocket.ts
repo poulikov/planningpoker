@@ -40,9 +40,10 @@ export const useSocket = () => {
       setError(error.message);
     });
 
-    socket.on('join_confirmed', ({ participantId }) => {
-      console.log('[useSocket] Join confirmed, my participantId:', participantId);
+    socket.on('join_confirmed', ({ participantId, isAuthor }) => {
+      console.log('[useSocket] Join confirmed, my participantId:', participantId, 'isAuthor:', isAuthor);
       setCurrentParticipantId(participantId);
+      useSessionStore.getState().setIsAuthor(isAuthor === true);
     });
 
     socket.on('participant_joined', (participant) => {
@@ -218,6 +219,7 @@ export const useSocket = () => {
   }, []);
 
   const joinSession = useCallback((sessionId: string, participantName: string, participantId?: string) => {
+    useSessionStore.getState().setIsAuthor(false);
     const socket = getSocket();
     const authorId = getAuthorId(sessionId);
     socket.emit('join_session', { sessionId, participantName, participantId, authorId });
