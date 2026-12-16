@@ -2,7 +2,7 @@ import { useEffect, useCallback } from 'react';
 import { getSocket, disconnectSocket } from '../lib/socket';
 import { useSessionStore } from '../store/sessionStore';
 import { getAuthorId } from '../lib/userId';
-import type { VotingStartedEvent, VotingState } from '../types';
+import type { Vote, VotingStartedEvent, VotingState } from '../types';
 
 export const useSocket = () => {
   const {
@@ -77,12 +77,18 @@ export const useSocket = () => {
       const votedParticipantIds = isRejoin && currentVotes 
         ? currentVotes.map((vote) => vote.participantId)
         : [];
+
+      // votes_revealed may already have marked this same task revealed.
+      // A later voting_started for it must not hide the results again.
+      // A different task, and voting_reset, still start from a closed deck.
+      const previousVoting = useSessionStore.getState().votingState;
+      const keepRevealed = previousVoting?.taskId === taskId && previousVoting.isRevealed;
       
       setVotingState({
         taskId,
         participantsVoted: votedParticipantIds,
-        isRevealed: false,
-        remainingTime: timeout,
+        isRevealed: keepRevealed,
+        remainingTime: keepRevealed ? 0 : timeout,
         votesCount: votedParticipantIds.length,
         participantsCount: currentParticipants.length,
       });
@@ -126,13 +132,24 @@ export const useSocket = () => {
       const { taskId, votes } = data;
       
       setVotingState((prev: VotingState | null): VotingState | null => {
-        if (!prev || prev.taskId !== taskId) return prev;
+        if (prev && prev.taskId !== taskId) return prev;
         console.log('[useSocket] Updating votingState - isRevealed: true');
+        const revealedVotes: Vote[] = Array.isArray(votes) ? votes : [];
+        if (!prev) {
+          return {
+            taskId,
+            participantsVoted: revealedVotes.map((vote) => vote.participantId),
+            isRevealed: true,
+            remainingTime: 0,
+            votesCount: revealedVotes.length,
+            participantsCount: revealedVotes.length,
+          };
+        }
         return {
           ...prev,
           isRevealed: true,
           remainingTime: 0,
-        } as VotingState;
+        };
       });
       
       setVotes(votes || []);

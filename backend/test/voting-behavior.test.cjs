@@ -792,6 +792,246 @@ test('after reveal GET /api/votes/task/:taskId returns vote values', async (t) =
   assert.equal(values.get(guestJoin.participantId), '8');
 });
 
+test('after reveal another submit_vote is rejected and does not change the stored vote or reveal again', async (t) => {
+  const server = await startTestServer();
+  const sockets = [];
+  t.after(async () => {
+    await Promise.all(sockets.map((socket) => closeSocket(socket)));
+    await server.stop();
+  });
+
+  const authorId = `author-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const guestId = `guest-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const session = await createSession(server.baseUrl, {
+    name: 'Reject vote after reveal',
+    authorId,
+    votingTimeout: 60,
+  });
+
+  const author = await connectSocket(server.baseUrl);
+  const guest = await connectSocket(server.baseUrl);
+  sockets.push(author, guest);
+
+  const authorJoin = await joinNamed(author, session, 'Author', authorId, authorId);
+  const guestJoin = await joinNamed(guest, session, 'Guest', guestId);
+  const task = await createTask(author, session, 'Closed vote');
+  const guestVoting = waitForEvent(guest, 'voting_started');
+  await startVoting(author, session, task.id);
+  await guestVoting;
+
+  const authorRevealed = trackEvents(author, 'votes_revealed');
+  const guestRevealed = trackEvents(guest, 'votes_revealed');
+  await submitVote(author, task.id, '5');
+  await submitVote(guest, task.id, '8');
+  await waitUntil(
+    () => authorRevealed.length > 0 && guestRevealed.length > 0,
+    3000,
+    'votes were not revealed',
+  );
+  assert.equal(authorRevealed.length, 1);
+  assert.equal(guestRevealed.length, 1);
+
+  const authorErrors = trackEvents(author, 'error');
+  author.emit('submit_vote', { taskId: task.id, value: '21' });
+
+  const deadline = Date.now() + 3000;
+  let stored = await readStoredVoteValue(task.id, authorJoin.participantId);
+  while (Date.now() < deadline && authorErrors.length === 0 && stored === '5') {
+    await sleep(50);
+    stored = await readStoredVoteValue(task.id, authorJoin.participantId);
+  }
+
+  assert.equal(stored, '5', 'submit_vote after reveal changed the stored vote');
+  assert.equal(authorErrors.length, 1, 'submit_vote after reveal did not emit an error');
+  assert.equal(typeof authorErrors[0].message, 'string');
+  assert.ok(authorErrors[0].message.length > 0);
+  assert.equal(authorRevealed.length, 1, 'a second votes_revealed was emitted to the voter');
+  assert.equal(guestRevealed.length, 1, 'a second votes_revealed was emitted to the room');
+  assert.equal(await readStoredVoteValue(task.id, guestJoin.participantId), '8');
+  const rows = await readStoredVotes(task.id);
+  assert.equal(rows.length, 2);
+});
+
+test('rejoining a revealed task receives votes_revealed after voting_started', async (t) => {
+  const server = await startTestServer();
+  const sockets = [];
+  t.after(async () => {
+    await Promise.all(sockets.map((socket) => closeSocket(socket)));
+    await server.stop();
+  });
+
+  const authorId = `author-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const guestId = `guest-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const session = await createSession(server.baseUrl, {
+    name: 'Rejoin sees revealed votes',
+    authorId,
+    votingTimeout: 60,
+  });
+
+  const author = await connectSocket(server.baseUrl);
+  const guest = await connectSocket(server.baseUrl);
+  sockets.push(author, guest);
+
+  const authorJoin = await joinNamed(author, session, 'Author', authorId, authorId);
+  const guestJoin = await joinNamed(guest, session, 'Guest', guestId);
+  const task = await createTask(author, session, 'Rejoin revealed');
+  const guestVoting = waitForEvent(guest, 'voting_started');
+  await startVoting(author, session, task.id);
+  await guestVoting;
+
+  const revealed = trackEvents(author, 'votes_revealed');
+  await submitVote(author, task.id, '5');
+  await submitVote(guest, task.id, '8');
+  await waitUntil(
+    () => revealed.length > 0,
+    3000,
+    'votes were not revealed before rejoin',
+  );
+
+  await closeSocket(guest);
+  const rejoined = await connectSocket(server.baseUrl);
+  sockets.push(rejoined);
+
+  const sequence = [];
+  rejoined.on('voting_started', (payload) => sequence.push(['voting_started', payload]));
+  rejoined.on('votes_revealed', (payload) => sequence.push(['votes_revealed', payload]));
+  const rejoinConfirmed = waitForEvent(rejoined, 'join_confirmed');
+  joinSession(rejoined, {
+    sessionId: session.id,
+    participantName: 'Guest',
+    participantId: guestId,
+  });
+
+  const confirmed = await rejoinConfirmed;
+  assert.equal(confirmed.participantId, guestJoin.participantId);
+  const revealDeadline = Date.now() + 3000;
+  while (Date.now() < revealDeadline && !sequence.some(([name]) => name === 'votes_revealed')) {
+    await sleep(30);
+  }
+  assert.equal(
+    sequence.some(([name]) => name === 'votes_revealed'),
+    true,
+    `rejoin did not receive votes_revealed; saw ${sequence.map(([name]) => name).join(',') || 'nothing'}`,
+  );
+
+  const names = sequence.map(([name]) => name);
+  const startedAt = names.indexOf('voting_started');
+  const revealedAt = names.lastIndexOf('votes_revealed');
+  assert.ok(startedAt !== -1, 'rejoin did not receive voting_started');
+  assert.ok(revealedAt > startedAt, 'votes_revealed arrived before voting_started');
+
+  const payload = sequence[revealedAt][1];
+  assert.equal(payload.taskId, task.id);
+  assert.equal(payload.votes.length, 2);
+  const byParticipant = new Map(payload.votes.map((vote) => [vote.participantId, vote]));
+  for (const [participantId, value] of [
+    [authorJoin.participantId, '5'],
+    [guestJoin.participantId, '8'],
+  ]) {
+    const vote = byParticipant.get(participantId);
+    assert.ok(vote, `revealed payload missing vote for ${participantId}`);
+    assert.equal(vote.value, value);
+    assert.equal(vote.participant.id, participantId);
+    assert.equal(typeof vote.participant.name, 'string');
+    assert.ok(vote.participant.name.length > 0);
+  }
+});
+
+test('two simultaneous submit_vote calls from the same participant save one vote', async (t) => {
+  const server = await startTestServer();
+  const sockets = [];
+  t.after(async () => {
+    await Promise.all(sockets.map((socket) => closeSocket(socket)));
+    await server.stop();
+  });
+
+  const authorId = `author-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const guestId = `guest-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const session = await createSession(server.baseUrl, {
+    name: 'Concurrent submit_vote',
+    authorId,
+    votingTimeout: 60,
+  });
+
+  const author = await connectSocket(server.baseUrl);
+  const authorAgain = await connectSocket(server.baseUrl);
+  const guest = await connectSocket(server.baseUrl);
+  sockets.push(author, authorAgain, guest);
+
+  const authorJoin = await joinNamed(author, session, 'Author', authorId, authorId);
+  const authorSecond = await joinNamed(authorAgain, session, 'Author', authorId, authorId);
+  assert.equal(authorSecond.participantId, authorJoin.participantId);
+  await joinNamed(guest, session, 'Guest', guestId);
+
+  const task = await createTask(author, session, 'Concurrent vote');
+  const guestVoting = waitForEvent(guest, 'voting_started');
+  await startVoting(author, session, task.id);
+  await guestVoting;
+
+  const errors = [];
+  const received = [];
+  author.on('error', (payload) => errors.push(payload));
+  authorAgain.on('error', (payload) => errors.push(payload));
+  author.on('vote_received', (payload) => received.push(payload));
+  authorAgain.on('vote_received', (payload) => received.push(payload));
+
+  // Hold an exclusive lock so both handlers read "no row" and then insert
+  // together. Without the lock the two round-trips usually miss each other
+  // and the second call updates the row the first one already created.
+  await withVoteTableLock(async () => {
+    author.emit('submit_vote', { taskId: task.id, value: '5' });
+    authorAgain.emit('submit_vote', { taskId: task.id, value: '8' });
+    await sleep(500);
+  });
+
+  await waitUntil(
+    () => received.length + errors.length >= 2,
+    4000,
+    `both submit_vote calls did not finish; votes=${received.length} errors=${JSON.stringify(errors)}`,
+  );
+  await sleep(200);
+
+  const failed = errors.filter((payload) => payload && payload.message === 'Failed to submit vote');
+  assert.deepEqual(
+    failed,
+    [],
+    `simultaneous submit_vote failed: ${JSON.stringify(errors)}`,
+  );
+  const rows = await readStoredVotes(task.id);
+  assert.equal(rows.length, 1, `expected one vote row, found ${rows.length}`);
+  assert.equal(rows[0].participantId, authorJoin.participantId);
+  assert.ok(
+    rows[0].value === '5' || rows[0].value === '8',
+    `unexpected vote value ${rows[0].value}`,
+  );
+});
+
+async function withVoteTableLock(whileLocked) {
+  const { PrismaClient } = require('@prisma/client');
+  const prisma = new PrismaClient();
+  try {
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`LOCK TABLE "Vote" IN EXCLUSIVE MODE`;
+      await whileLocked();
+    }, { timeout: 20000, maxWait: 10000 });
+  } finally {
+    await prisma.$disconnect();
+  }
+}
+
+async function readStoredVotes(taskId) {
+  const { PrismaClient } = require('@prisma/client');
+  const prisma = new PrismaClient();
+  try {
+    return await prisma.vote.findMany({
+      where: { taskId },
+      orderBy: { votedAt: 'asc' },
+    });
+  } finally {
+    await prisma.$disconnect();
+  }
+}
+
 async function readStoredVoteValue(taskId, participantId) {
   const { PrismaClient } = require('@prisma/client');
   const prisma = new PrismaClient();
