@@ -1,12 +1,15 @@
 import { Router, Request, Response } from 'express';
+import rateLimit from 'express-rate-limit';
 import { prisma } from '../index';
 import { z } from 'zod';
+import { authorActionRateLimitOptions } from '../utils/authorRateLimit';
 
 function authorizesSession(authorHeader: string | undefined, authorId: string): boolean {
   return Boolean(authorHeader) && authorHeader === authorId;
 }
 
 const router = Router();
+const taskAuthorLimiter = rateLimit(authorActionRateLimitOptions());
 
 const createTaskSchema = z.object({
   sessionId: z.string().uuid(),
@@ -14,7 +17,7 @@ const createTaskSchema = z.object({
   description: z.string().optional(),
 });
 
-router.post('/', async (req: Request, res: Response) => {
+router.post('/', taskAuthorLimiter, async (req: Request, res: Response) => {
   try {
     const data = createTaskSchema.parse(req.body);
     const session = await prisma.session.findUnique({
@@ -58,7 +61,7 @@ router.get('/:sessionId', async (req: Request, res: Response) => {
   }
 });
 
-router.patch('/:id', async (req: Request, res: Response) => {
+router.patch('/:id', taskAuthorLimiter, async (req: Request, res: Response) => {
   try {
     const task = await prisma.task.findUnique({
       where: { id: req.params.id },

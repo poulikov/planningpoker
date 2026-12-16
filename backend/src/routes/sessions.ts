@@ -1,9 +1,13 @@
 import { Router, Request, Response } from 'express';
+import rateLimit from 'express-rate-limit';
 import { prisma } from '../index';
 import { z } from 'zod';
+import { authorActionRateLimitOptions } from '../utils/authorRateLimit';
 import { omitAuthorId } from '../utils/publicPayload';
 
 const router = Router();
+const sessionReadLimiter = rateLimit(authorActionRateLimitOptions());
+const sessionAuthorLimiter = rateLimit(authorActionRateLimitOptions());
 
 // Inactivity timeout: 2 minutes (same as in handlers)
 const INACTIVITY_TIMEOUT = 2 * 60 * 1000;
@@ -37,7 +41,7 @@ router.post('/', async (req: Request, res: Response) => {
   }
 });
 
-router.get('/:id', async (req: Request, res: Response) => {
+router.get('/:id', sessionReadLimiter, async (req: Request, res: Response) => {
   try {
     const cutoffTime = new Date(Date.now() - INACTIVITY_TIMEOUT);
     
@@ -68,7 +72,7 @@ router.get('/:id', async (req: Request, res: Response) => {
 });
 
 // Complete a session
-router.patch('/:id/complete', async (req: Request, res: Response) => {
+router.patch('/:id/complete', sessionAuthorLimiter, async (req: Request, res: Response) => {
   try {
     const session = await prisma.session.findUnique({
       where: { id: req.params.id },

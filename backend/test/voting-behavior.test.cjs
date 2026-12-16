@@ -1419,6 +1419,41 @@ test('REST task and session mutations require the session X-Author-Id', async (t
   assert.equal(JSON.stringify(state).includes(authorId), false);
 });
 
+test('author task creation is rate limited', async (t) => {
+  const server = await startTestServer({
+    env: { AUTHOR_ACTION_RATE_LIMIT: '2' },
+  });
+  t.after(() => server.stop());
+
+  const authorId = `rate-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const session = await createSession(server.baseUrl, {
+    name: 'Rate limited tasks',
+    authorId,
+  });
+
+  const first = await apiRequest(server.baseUrl, 'POST', '/api/tasks', {
+    authorId,
+    body: { sessionId: session.id, title: 'First' },
+  });
+  const second = await apiRequest(server.baseUrl, 'POST', '/api/tasks', {
+    authorId,
+    body: { sessionId: session.id, title: 'Second' },
+  });
+  const third = await apiRequest(server.baseUrl, 'POST', '/api/tasks', {
+    authorId,
+    body: { sessionId: session.id, title: 'Third' },
+  });
+
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+  assert.equal(third.status, 429);
+  assert.equal(third.data.error, 'Too many requests');
+
+  const tasks = await getJson(`${server.baseUrl}/api/tasks/${session.id}`);
+  assert.equal(tasks.length, 2);
+  assert.deepEqual(tasks.map((task) => task.title), ['First', 'Second']);
+});
+
 test('the session creator receives isAuthor and can create, start voting, and complete', async (t) => {
   const server = await startTestServer();
   const sockets = [];
