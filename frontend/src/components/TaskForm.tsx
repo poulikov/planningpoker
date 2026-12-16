@@ -3,7 +3,6 @@ import { Input } from './Input';
 import { Button } from './Button';
 import { useSocket } from '../hooks/useSocket';
 import { useSessionStore } from '../store/sessionStore';
-import { isSessionAuthor } from '../lib/userId';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { HelpCircle, Eye, Edit } from 'lucide-react';
 
@@ -14,10 +13,8 @@ export const TaskForm = () => {
   const [description, setDescription] = useState('');
   const [activeTab, setActiveTab] = useState<TabMode>('write');
   const [showHelp, setShowHelp] = useState(false);
-  const { session } = useSessionStore();
+  const { session, isAuthor } = useSessionStore();
   const { createTask } = useSocket();
-
-  const isAuthor = session ? isSessionAuthor(session.id, session.authorId) : false;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();

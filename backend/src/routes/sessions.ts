@@ -1,8 +1,13 @@
 import { Router, Request, Response } from 'express';
+import rateLimit from 'express-rate-limit';
 import { prisma } from '../index';
 import { z } from 'zod';
+import { authorActionRateLimitOptions } from '../utils/authorRateLimit';
+import { omitAuthorId } from '../utils/publicPayload';
 
 const router = Router();
+const sessionReadLimiter = rateLimit(authorActionRateLimitOptions());
+const sessionAuthorLimiter = rateLimit(authorActionRateLimitOptions());
 
 // Inactivity timeout: 2 minutes (same as in handlers)
 const INACTIVITY_TIMEOUT = 2 * 60 * 1000;
@@ -36,7 +41,7 @@ router.post('/', async (req: Request, res: Response) => {
   }
 });
 
-router.get('/:id', async (req: Request, res: Response) => {
+router.get('/:id', sessionReadLimiter, async (req: Request, res: Response) => {
   try {
     const cutoffTime = new Date(Date.now() - INACTIVITY_TIMEOUT);
     
@@ -59,7 +64,7 @@ router.get('/:id', async (req: Request, res: Response) => {
     if (!session) {
       return res.status(404).json({ error: 'Session not found' });
     }
-    res.json(session);
+    res.json(omitAuthorId(session));
   } catch (error) {
     console.error('Error fetching session:', error);
     res.status(500).json({ error: 'Failed to fetch session' });
@@ -67,15 +72,8 @@ router.get('/:id', async (req: Request, res: Response) => {
 });
 
 // Complete a session
-router.patch('/:id/complete', async (req: Request, res: Response) => {
+router.patch('/:id/complete', sessionAuthorLimiter, async (req: Request, res: Response) => {
   try {
-    const { participantId } = req.body;
-    
-    if (!participantId) {
-      return res.status(400).json({ error: 'Participant ID is required' });
-    }
-
-    // Get session to verify author
     const session = await prisma.session.findUnique({
       where: { id: req.params.id },
     });
@@ -84,8 +82,8 @@ router.patch('/:id/complete', async (req: Request, res: Response) => {
       return res.status(404).json({ error: 'Session not found' });
     }
 
-    // Only author can complete the session
-    if (session.authorId !== participantId) {
+    const authorId = req.get('X-Author-Id');
+    if (!authorId || authorId !== session.authorId) {
       return res.status(403).json({ error: 'Only session author can complete the session' });
     }
 
@@ -108,7 +106,7 @@ router.patch('/:id/complete', async (req: Request, res: Response) => {
       },
     });
 
-    res.json(updatedSession);
+    res.json(omitAuthorId(updatedSession));
   } catch (error) {
     console.error('Error completing session:', error);
     res.status(500).json({ error: 'Failed to complete session' });

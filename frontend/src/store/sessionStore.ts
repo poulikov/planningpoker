@@ -13,6 +13,12 @@ export const parseStoryPointsScale = (scale: string): string[] => {
   }
 };
 
+function withoutAuthorId(session: Session): Session {
+  const next = { ...session } as Session & { authorId?: string };
+  delete next.authorId;
+  return next;
+}
+
 interface SessionStore {
   session: Session | null;
   participants: Participant[];
@@ -22,11 +28,13 @@ interface SessionStore {
   votes: Vote[];
   myVote: string | null;
   currentParticipantId: string | null;
+  isAuthor: boolean;
   isConnected: boolean;
   isLoading: boolean;
   error: string | null;
 
   setSession: (session: Session) => void;
+  setIsAuthor: (isAuthor: boolean) => void;
   setCurrentParticipantId: (id: string | null) => void;
   setParticipants: (participants: Participant[]) => void;
   addParticipant: (participant: Participant) => void;
@@ -54,11 +62,17 @@ export const useSessionStore = create<SessionStore>((set) => ({
   votes: [],
   myVote: null,
   currentParticipantId: null,
+  isAuthor: false,
   isConnected: false,
   isLoading: false,
   error: null,
 
-  setSession: (session) => set({ session }),
+  setSession: (session) => set({
+    session: withoutAuthorId(session),
+    isAuthor: false,
+  }),
+
+  setIsAuthor: (isAuthor) => set({ isAuthor }),
 
   setParticipants: (participants) => set({ 
     participants: participants.filter((p, index, self) => 
@@ -141,6 +155,7 @@ export const useSessionStore = create<SessionStore>((set) => ({
     votes: [],
     myVote: null,
     currentParticipantId: null,
+    isAuthor: false,
     error: null,
   }),
 }));

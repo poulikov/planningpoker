@@ -5,16 +5,12 @@ import { Timer } from './Timer';
 import { Button } from './Button';
 import { useSessionStore } from '../store/sessionStore';
 import { useSocket } from '../hooks/useSocket';
-import { isSessionAuthor } from '../lib/userId';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
 export const VotingArea = memo(({ task }: { task: Task | null }) => {
-  const { votingState, myVote, votes, session } = useSessionStore();
+  const { votingState, myVote, votes, session, isAuthor } = useSessionStore();
   const { startVoting, submitVote, revealVotes, resetVoting, completeTask } = useSocket();
-  
-  // Check if current user is the session author
-  const isAuthor = session ? isSessionAuthor(session.id, session.authorId) : false;
 
   // Проверяем, разошлись ли оценки (есть ли разные значения)
   const hasDiverged = useMemo(() => {
@@ -104,7 +100,7 @@ export const VotingArea = memo(({ task }: { task: Task | null }) => {
   // Нет активного голосования - показываем информацию о задаче
   if (!votingState) {
     console.log('[VotingArea] No voting state, showing start button for task:', task.id);
-    const canStartVoting = session && isSessionAuthor(session.id, session.authorId);
+    const canStartVoting = Boolean(session && isAuthor);
     
     return (
       <div className="bg-white/95 backdrop-blur-sm rounded-xl shadow-lg p-6 border border-white/20">

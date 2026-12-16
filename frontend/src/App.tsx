@@ -103,6 +103,7 @@ function App() {
 
     return () => {
       disconnect();
+      useSessionStore.getState().setIsAuthor(false);
     };
   }, []); // Run only once on mount
 

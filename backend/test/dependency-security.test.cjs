@@ -34,8 +34,10 @@ test('Zod upgrade preserves REST validation and valid session/task creation', as
     stdio: 'ignore',
   });
   const base = `http://127.0.0.1:${port}`;
-  const post = (path, data) => fetch(base + path, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data),
+  const post = (path, data, extraHeaders = {}) => fetch(base + path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...extraHeaders },
+    body: JSON.stringify(data),
   });
   try {
     let ready = false;
@@ -60,7 +62,13 @@ test('Zod upgrade preserves REST validation and valid session/task creation', as
       assert.equal(invalid.status, 400);
       assert.ok(Array.isArray((await invalid.json()).error));
     }
-    const task = await post('/api/tasks', { sessionId: session.id, title: 'Valid task' });
+    const missingAuthor = await post('/api/tasks', { sessionId: session.id, title: 'Missing author' });
+    assert.equal(missingAuthor.status, 403);
+    const task = await post(
+      '/api/tasks',
+      { sessionId: session.id, title: 'Valid task' },
+      { 'X-Author-Id': session.authorId },
+    );
     assert.equal(task.status, 200);
     assert.equal((await task.json()).sessionId, session.id);
   } finally {

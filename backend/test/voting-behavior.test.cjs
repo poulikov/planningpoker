@@ -1062,3 +1062,446 @@ async function assertParticipantAndVote(baseUrl, sessionId, taskId, participantI
     : await readStoredVoteValue(taskId, participantId);
   assert.equal(visibleValue, value, `vote ${value} for ${participantId} missing`);
 }
+
+function containsAuthorIdKey(value) {
+  if (Array.isArray(value)) {
+    return value.some((item) => containsAuthorIdKey(item));
+  }
+  if (value && typeof value === 'object') {
+    return Object.entries(value).some(([key, child]) => key === 'authorId' || containsAuthorIdKey(child));
+  }
+  return false;
+}
+
+function waitForSocketError(socket, timeoutMs = 2000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      socket.off('error', onError);
+      reject(new Error(`Timed out waiting for socket error after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    function onError(payload) {
+      clearTimeout(timer);
+      socket.off('error', onError);
+      resolve(payload);
+    }
+
+    socket.on('error', onError);
+  });
+}
+
+async function expectSocketError(socket, eventName, payload) {
+  const errorPromise = waitForSocketError(socket);
+  socket.emit(eventName, payload);
+  const error = await errorPromise;
+  assert.equal(typeof error?.message, 'string');
+  assert.ok(error.message.length > 0);
+  return error;
+}
+
+async function apiRequest(baseUrl, method, path, { body, authorId } = {}) {
+  const headers = { 'content-type': 'application/json' };
+  if (authorId !== undefined) {
+    headers['X-Author-Id'] = authorId;
+  }
+  const response = await fetch(`${baseUrl}${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => ({}));
+  return { status: response.status, data };
+}
+
+test('GET /api/sessions/:id hides authorId and a spoofed participantId is not the author', async (t) => {
+  const server = await startTestServer();
+  const sockets = [];
+  t.after(async () => {
+    await Promise.all(sockets.map((socket) => closeSocket(socket)));
+    await server.stop();
+  });
+
+  const authorId = `secret-author-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const session = await createSession(server.baseUrl, {
+    name: 'Hidden author',
+    authorId,
+  });
+  assert.equal(session.authorId, authorId);
+
+  const fetched = await getJson(`${server.baseUrl}/api/sessions/${session.id}`);
+  assert.equal(containsAuthorIdKey(fetched), false);
+  assert.equal(JSON.stringify(fetched).includes(authorId), false);
+
+  const spoof = await connectSocket(server.baseUrl);
+  sockets.push(spoof);
+  const confirmed = waitForEvent(spoof, 'join_confirmed');
+  const participantsUpdated = waitForEvent(spoof, 'participants_updated');
+  joinSession(spoof, {
+    sessionId: session.id,
+    participantName: 'Spoofer',
+    participantId: authorId,
+    authorId: 'not-the-secret',
+  });
+
+  const join = await confirmed;
+  assert.equal(join.isAuthor, false);
+  const participants = await participantsUpdated;
+  assert.equal(containsAuthorIdKey(participants), false);
+
+  const added = trackEvents(spoof, 'task_added');
+  await expectSocketError(spoof, 'create_task', {
+    sessionId: session.id,
+    title: 'Illicit task',
+  });
+  await sleep(200);
+  assert.equal(added.length, 0);
+
+  const tasks = await getJson(`${server.baseUrl}/api/tasks/${session.id}`);
+  assert.equal(tasks.length, 0);
+  const after = await getJson(`${server.baseUrl}/api/sessions/${session.id}`);
+  assert.equal(containsAuthorIdKey(after), false);
+  assert.equal(
+    after.participants.some((participant) => participant.clientId === authorId),
+    true,
+  );
+});
+
+test('author of session A cannot mutate session B over the socket', async (t) => {
+  const server = await startTestServer();
+  const sockets = [];
+  t.after(async () => {
+    await Promise.all(sockets.map((socket) => closeSocket(socket)));
+    await server.stop();
+  });
+
+  const authorAId = `author-a-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const authorBId = `author-b-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const guestBId = `guest-b-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const sessionA = await createSession(server.baseUrl, {
+    name: 'Session A',
+    authorId: authorAId,
+    votingTimeout: 60,
+  });
+  const sessionB = await createSession(server.baseUrl, {
+    name: 'Session B',
+    authorId: authorBId,
+    votingTimeout: 60,
+  });
+
+  const authorA = await connectSocket(server.baseUrl);
+  const authorB = await connectSocket(server.baseUrl);
+  const guestB = await connectSocket(server.baseUrl);
+  sockets.push(authorA, authorB, guestB);
+
+  const authorBConfirmed = waitForEvent(authorB, 'join_confirmed');
+  joinSession(authorB, {
+    sessionId: sessionB.id,
+    participantName: 'Author B',
+    participantId: `client-${authorBId}`,
+    authorId: authorBId,
+  });
+  const authorBJoin = await authorBConfirmed;
+  assert.equal(authorBJoin.isAuthor, true);
+
+  const guestBConfirmed = waitForEvent(guestB, 'join_confirmed');
+  joinSession(guestB, {
+    sessionId: sessionB.id,
+    participantName: 'Guest B',
+    participantId: guestBId,
+  });
+  await guestBConfirmed;
+
+  const task = await createTask(authorB, sessionB, 'Protected task');
+  const guestVoting = waitForEvent(guestB, 'voting_started');
+  await startVoting(authorB, sessionB, task.id);
+  await guestVoting;
+  await submitVote(authorB, task.id, '5');
+
+  const authorAConfirmed = waitForEvent(authorA, 'join_confirmed');
+  joinSession(authorA, {
+    sessionId: sessionA.id,
+    participantName: 'Author A',
+    participantId: `client-${authorAId}`,
+    authorId: authorAId,
+  });
+  const authorAJoin = await authorAConfirmed;
+  assert.equal(authorAJoin.isAuthor, true);
+
+  const forbidden = {
+    task_added: trackEvents(guestB, 'task_added'),
+    voting_started: trackEvents(guestB, 'voting_started'),
+    votes_revealed: trackEvents(guestB, 'votes_revealed'),
+    voting_reset: trackEvents(guestB, 'voting_reset'),
+    task_completed: trackEvents(guestB, 'task_completed'),
+    session_completed: trackEvents(guestB, 'session_completed'),
+  };
+
+  async function assertSessionBUntouched(label) {
+    const state = await getJson(`${server.baseUrl}/api/sessions/${sessionB.id}`);
+    const stored = state.tasks.find((item) => item.id === task.id);
+    const storedVote = await readStoredVoteValue(task.id, authorBJoin.participantId);
+    assert.equal(containsAuthorIdKey(state), false, label);
+    assert.equal(state.status, 'active', label);
+    assert.equal(state.currentTaskId, task.id, label);
+    assert.equal(state.tasks.length, 1, label);
+    assert.equal(stored.status, 'voting', label);
+    assert.equal(stored.revealedAt ?? null, null, label);
+    assert.equal(stored.storyPoints ?? null, null, label);
+    assert.equal(storedVote, '5', label);
+  }
+
+  await assertSessionBUntouched('before cross-session attempts');
+
+  await expectSocketError(authorA, 'create_task', {
+    sessionId: sessionB.id,
+    title: 'Cross-session task',
+  });
+  await assertSessionBUntouched('create_task');
+
+  await expectSocketError(authorA, 'start_voting', {
+    sessionId: sessionB.id,
+    taskId: task.id,
+  });
+  await expectSocketError(authorA, 'start_voting', {
+    sessionId: sessionA.id,
+    taskId: task.id,
+  });
+  await assertSessionBUntouched('start_voting');
+
+  await expectSocketError(authorA, 'reveal_votes', {
+    sessionId: sessionB.id,
+    taskId: task.id,
+  });
+  await expectSocketError(authorA, 'reveal_votes', {
+    sessionId: sessionA.id,
+    taskId: task.id,
+  });
+  await assertSessionBUntouched('reveal_votes');
+
+  await expectSocketError(authorA, 'reset_voting', {
+    sessionId: sessionB.id,
+    taskId: task.id,
+  });
+  await expectSocketError(authorA, 'reset_voting', {
+    sessionId: sessionA.id,
+    taskId: task.id,
+  });
+  await assertSessionBUntouched('reset_voting');
+
+  await expectSocketError(authorA, 'complete_task', {
+    taskId: task.id,
+    storyPoints: '99',
+  });
+  await assertSessionBUntouched('complete_task');
+
+  await expectSocketError(authorA, 'complete_session', {
+    sessionId: sessionB.id,
+  });
+  await assertSessionBUntouched('complete_session');
+
+  assert.deepEqual(forbidden.task_added, []);
+  assert.deepEqual(forbidden.voting_started, []);
+  assert.deepEqual(forbidden.votes_revealed, []);
+  assert.deepEqual(forbidden.voting_reset, []);
+  assert.deepEqual(forbidden.task_completed, []);
+  assert.deepEqual(forbidden.session_completed, []);
+
+  const sessionAState = await getJson(`${server.baseUrl}/api/sessions/${sessionA.id}`);
+  assert.equal(sessionAState.status, 'active');
+  assert.equal(sessionAState.tasks.length, 0);
+  assert.equal(containsAuthorIdKey(sessionAState), false);
+});
+
+test('REST task and session mutations require the session X-Author-Id', async (t) => {
+  const server = await startTestServer();
+  t.after(() => server.stop());
+
+  const authorId = `author-rest-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const otherAuthorId = `other-rest-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const missingId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const session = await createSession(server.baseUrl, {
+    name: 'REST protected',
+    authorId,
+  });
+  await createSession(server.baseUrl, {
+    name: 'Other session',
+    authorId: otherAuthorId,
+  });
+
+  const missingHeader = await apiRequest(server.baseUrl, 'POST', '/api/tasks', {
+    body: { sessionId: session.id, title: 'No header' },
+  });
+  assert.equal(missingHeader.status, 403);
+
+  const wrongHeader = await apiRequest(server.baseUrl, 'POST', '/api/tasks', {
+    authorId: otherAuthorId,
+    body: { sessionId: session.id, title: 'Wrong header' },
+  });
+  assert.equal(wrongHeader.status, 403);
+
+  const missingSession = await apiRequest(server.baseUrl, 'POST', '/api/tasks', {
+    authorId,
+    body: { sessionId: missingId, title: 'Missing session' },
+  });
+  assert.equal(missingSession.status, 404);
+
+  let tasks = await getJson(`${server.baseUrl}/api/tasks/${session.id}`);
+  assert.equal(tasks.length, 0);
+
+  const created = await apiRequest(server.baseUrl, 'POST', '/api/tasks', {
+    authorId,
+    body: { sessionId: session.id, title: 'Authorized task', description: 'ok' },
+  });
+  assert.equal(created.status, 200);
+  assert.equal(created.data.sessionId, session.id);
+  assert.equal(created.data.title, 'Authorized task');
+
+  const patchMissing = await apiRequest(server.baseUrl, 'PATCH', `/api/tasks/${created.data.id}`, {
+    body: { status: 'completed', storyPoints: '99' },
+  });
+  assert.equal(patchMissing.status, 403);
+
+  const patchWrong = await apiRequest(server.baseUrl, 'PATCH', `/api/tasks/${created.data.id}`, {
+    authorId: otherAuthorId,
+    body: { status: 'completed', storyPoints: '99' },
+  });
+  assert.equal(patchWrong.status, 403);
+
+  tasks = await getJson(`${server.baseUrl}/api/tasks/${session.id}`);
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].status, 'pending');
+  assert.equal(tasks[0].storyPoints ?? null, null);
+
+  const patched = await apiRequest(server.baseUrl, 'PATCH', `/api/tasks/${created.data.id}`, {
+    authorId,
+    body: { status: 'completed', storyPoints: '8' },
+  });
+  assert.equal(patched.status, 200);
+  assert.equal(patched.data.status, 'completed');
+  assert.equal(patched.data.storyPoints, '8');
+
+  const missingTask = await apiRequest(server.baseUrl, 'PATCH', `/api/tasks/${missingId}`, {
+    authorId,
+    body: { status: 'completed', storyPoints: '1' },
+  });
+  assert.equal(missingTask.status, 404);
+
+  const completeMissing = await apiRequest(server.baseUrl, 'PATCH', `/api/sessions/${session.id}/complete`);
+  assert.equal(completeMissing.status, 403);
+
+  const completeWrong = await apiRequest(server.baseUrl, 'PATCH', `/api/sessions/${session.id}/complete`, {
+    authorId: otherAuthorId,
+  });
+  assert.equal(completeWrong.status, 403);
+
+  let state = await getJson(`${server.baseUrl}/api/sessions/${session.id}`);
+  assert.equal(state.status, 'active');
+  assert.equal(containsAuthorIdKey(state), false);
+
+  const completeMissingSession = await apiRequest(
+    server.baseUrl,
+    'PATCH',
+    `/api/sessions/${missingId}/complete`,
+    { authorId },
+  );
+  assert.equal(completeMissingSession.status, 404);
+
+  const completed = await apiRequest(server.baseUrl, 'PATCH', `/api/sessions/${session.id}/complete`, {
+    authorId,
+  });
+  assert.equal(completed.status, 200);
+  assert.equal(completed.data.status, 'completed');
+  assert.equal(containsAuthorIdKey(completed.data), false);
+
+  state = await getJson(`${server.baseUrl}/api/sessions/${session.id}`);
+  assert.equal(state.status, 'completed');
+  assert.equal(containsAuthorIdKey(state), false);
+  assert.equal(JSON.stringify(state).includes(authorId), false);
+});
+
+test('author task creation is rate limited', async (t) => {
+  const server = await startTestServer({
+    env: { AUTHOR_ACTION_RATE_LIMIT: '2' },
+  });
+  t.after(() => server.stop());
+
+  const authorId = `rate-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const session = await createSession(server.baseUrl, {
+    name: 'Rate limited tasks',
+    authorId,
+  });
+
+  const first = await apiRequest(server.baseUrl, 'POST', '/api/tasks', {
+    authorId,
+    body: { sessionId: session.id, title: 'First' },
+  });
+  const second = await apiRequest(server.baseUrl, 'POST', '/api/tasks', {
+    authorId,
+    body: { sessionId: session.id, title: 'Second' },
+  });
+  const third = await apiRequest(server.baseUrl, 'POST', '/api/tasks', {
+    authorId,
+    body: { sessionId: session.id, title: 'Third' },
+  });
+
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+  assert.equal(third.status, 429);
+  assert.equal(third.data.error, 'Too many requests');
+
+  const tasks = await getJson(`${server.baseUrl}/api/tasks/${session.id}`);
+  assert.equal(tasks.length, 2);
+  assert.deepEqual(tasks.map((task) => task.title), ['First', 'Second']);
+});
+
+test('the session creator receives isAuthor and can create, start voting, and complete', async (t) => {
+  const server = await startTestServer();
+  const sockets = [];
+  t.after(async () => {
+    await Promise.all(sockets.map((socket) => closeSocket(socket)));
+    await server.stop();
+  });
+
+  const authorId = `author-legit-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const clientId = `client-legit-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const session = await createSession(server.baseUrl, {
+    name: 'Legitimate author',
+    authorId,
+    votingTimeout: 45,
+  });
+  assert.equal(session.authorId, authorId);
+
+  const author = await connectSocket(server.baseUrl);
+  sockets.push(author);
+  const confirmed = waitForEvent(author, 'join_confirmed');
+  joinSession(author, {
+    sessionId: session.id,
+    participantName: 'Author',
+    participantId: clientId,
+    authorId,
+  });
+  const join = await confirmed;
+  assert.equal(join.isAuthor, true);
+  assert.notEqual(clientId, authorId);
+
+  const task = await createTask(author, session, 'Author task');
+  const started = await startVoting(author, session, task.id);
+  assert.equal(started.taskId, task.id);
+  assert.equal(started.timeout, 45);
+
+  const completed = waitForEvent(author, 'session_completed');
+  author.emit('complete_session', { sessionId: session.id });
+  const payload = await completed;
+  assert.equal(payload.sessionId, session.id);
+  assert.equal(payload.status, 'completed');
+  assert.equal(containsAuthorIdKey(payload), false);
+  assert.equal(JSON.stringify(payload).includes(authorId), false);
+
+  const fetched = await getJson(`${server.baseUrl}/api/sessions/${session.id}`);
+  assert.equal(fetched.status, 'completed');
+  assert.equal(containsAuthorIdKey(fetched), false);
+  assert.equal(JSON.stringify(fetched).includes(authorId), false);
+  const storedTask = fetched.tasks.find((item) => item.id === task.id);
+  assert.equal(storedTask.title, 'Author task');
+  assert.equal(storedTask.status, 'voting');
+});

@@ -4,14 +4,11 @@ import { Button } from './Button';
 import { ConfirmModal } from './ConfirmModal';
 import { useSocket } from '../hooks/useSocket';
 import { useSessionStore } from '../store/sessionStore';
-import { isSessionAuthor } from '../lib/userId';
 
 export const EndSessionButton: React.FC = () => {
   const [isModalOpen, setIsModalOpen] = useState(false);
-  const { session } = useSessionStore();
+  const { session, isAuthor } = useSessionStore();
   const { completeSession } = useSocket();
-
-  const isAuthor = session ? isSessionAuthor(session.id, session.authorId) : false;
 
   // Only show for author and active sessions
   if (!isAuthor || session?.status === 'completed') {
