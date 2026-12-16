@@ -250,6 +250,16 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
           ...(ownVote ? { myVote: ownVote.value } : {}),
         });
 
+        // A participant who joins after reveal must see the same results as
+        // everyone who was in the room when revealVotes ran.
+        if (activeVotingTask.revealedAt !== null) {
+          const revealedVotes = await loadRevealedVotes(prisma, activeVotingTask.id);
+          socket.emit('votes_revealed', {
+            taskId: activeVotingTask.id,
+            votes: revealedVotes,
+          });
+        }
+
         logger.info(`[WS] Sent voting state to reconnected participant: ${votes.length} votes`);
       }
 
@@ -352,30 +362,43 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
       const participantId = socket.data.participantId;
       const sessionId = socket.data.sessionId;
 
-      // Update activity
-      if (participantId) {
-        lastActivityMap.set(participantId, new Date());
+      if (!participantId || !sessionId) {
+        socket.emit('error', { message: 'Voting is not open for this task' });
+        return;
       }
 
-      const existingVote = await prisma.vote.findUnique({
+      const task = await prisma.task.findUnique({ where: { id: taskId } });
+      if (
+        !task
+        || task.sessionId !== sessionId
+        || task.status !== 'voting'
+        || task.revealedAt !== null
+      ) {
+        socket.emit('error', { message: 'Voting is not open for this task' });
+        return;
+      }
+
+      lastActivityMap.set(participantId, new Date());
+
+      // One statement keyed by the unique pair, so two in-flight votes from
+      // the same participant become one row instead of a unique-constraint error.
+      await prisma.vote.upsert({
         where: {
           taskId_participantId: {
             taskId,
             participantId,
           },
         },
+        create: {
+          taskId,
+          participantId,
+          value,
+        },
+        update: {
+          value,
+          votedAt: new Date(),
+        },
       });
-
-      if (existingVote) {
-        await prisma.vote.update({
-          where: { id: existingVote.id },
-          data: { value, votedAt: new Date() },
-        });
-      } else {
-        await prisma.vote.create({
-          data: { taskId, participantId, value },
-        });
-      }
 
       const votes = await prisma.vote.findMany({ where: { taskId } });
       const participants = await getActiveParticipants(sessionId, prisma);
@@ -728,16 +751,20 @@ async function revealVotes(sessionId: string, taskId: string, prismaClient: Pris
     return;
   }
 
-  const votes = await prismaClient.vote.findMany({
+  const votes = await loadRevealedVotes(prismaClient, taskId);
+
+  logger.info(`[WS] Emitting votes_revealed: ${votes.length} votes`);
+
+  io.to(sessionId).emit('votes_revealed', { taskId, votes });
+}
+
+async function loadRevealedVotes(prismaClient: PrismaClient, taskId: string) {
+  return prismaClient.vote.findMany({
     where: { taskId },
     include: {
       participant: true,
     },
   });
-
-  logger.info(`[WS] Emitting votes_revealed: ${votes.length} votes`);
-
-  io.to(sessionId).emit('votes_revealed', { taskId, votes });
 }
 
 // Export for use in periodic cleanup job
