@@ -1,4 +1,5 @@
 import { CheckCircle2, Calendar, Clock, Hash, ListTodo, Trophy, ArrowRight, FileText } from 'lucide-react';
+import { calculateAverageVote } from '../lib/voteAverage';
 import { useSessionStore } from '../store/sessionStore';
 import { Button } from './Button';
 import { MarkdownRenderer } from './MarkdownRenderer';
@@ -11,14 +12,8 @@ export const SessionSummary: React.FC = () => {
   const completedTasks = tasks.filter((t) => t.status === 'completed' && t.storyPoints);
   const totalTasks = tasks.length;
   const estimatedTasks = completedTasks.length;
-  
-  // Calculate average story points (only for numeric values)
-  const numericPoints = completedTasks
-    .map((t) => parseFloat(t.storyPoints || '0'))
-    .filter((n) => !isNaN(n));
-  const averagePoints = numericPoints.length > 0
-    ? (numericPoints.reduce((a, b) => a + b, 0) / numericPoints.length).toFixed(1)
-    : '-';
+  const averagePoints =
+    calculateAverageVote(completedTasks.map((task) => task.storyPoints ?? '')) ?? '-';
 
   const formatDate = (dateStr: string) => {
     return new Date(dateStr).toLocaleDateString('en-US', {
