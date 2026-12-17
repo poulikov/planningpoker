@@ -35,6 +35,14 @@ function App() {
   });
 
   useEffect(() => {
+    // Snapshot the URL on mount. Reading it here, instead of closing over the
+    // render-time params, keeps a later history.replaceState (auto-join) from
+    // retriggering this effect, disconnecting the socket, and skipping rejoin.
+    const params = new URLSearchParams(window.location.search);
+    const sessionId = params.get('session');
+    const urlName = params.get('name');
+    const urlUserId = params.get('pid');
+
     console.log('[App] useEffect triggered, sessionId:', sessionId);
 
     if (sessionId) {
@@ -105,7 +113,9 @@ function App() {
       disconnect();
       useSessionStore.getState().setIsAuthor(false);
     };
-  }, []); // Run only once on mount
+    // setSession, setTasks, joinSession, and disconnect are stable. URL params
+    // are read inside the effect so this still runs once per mount.
+  }, [setSession, setTasks, joinSession, disconnect]);
 
   // Track connection status
   useEffect(() => {

@@ -206,18 +206,17 @@ export function setupSocketHandlers(socket: Socket, io: Server, prisma: PrismaCl
   // Heartbeat handler
   socket.on('ping', async () => {
     const participantId = socket.data.participantId;
-    const sessionId = socket.data.sessionId;
-    
+
     if (participantId) {
       lastActivityMap.set(participantId, new Date());
-      
+
       // Update lastSeenAt in database
       try {
         await prisma.participant.update({
           where: { id: participantId },
           data: { lastSeenAt: new Date() },
         });
-      } catch (error) {
+      } catch {
         // Participant might have been deleted, ignore
       }
     }
