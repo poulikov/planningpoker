@@ -1,8 +1,6 @@
 import { create } from 'zustand';
 import { Session, Task, Participant, Vote, VotingState } from '../types';
-
-// Default: Standard Fibonacci (0, 1, 2, 3, 5, 8, 13, 21, ?, ☕)
-const DEFAULT_SCALE = ['0', '1', '2', '3', '5', '8', '13', '21', '?', '☕'];
+import { DEFAULT_SCALE } from '../lib/votingScale';
 
 export const parseStoryPointsScale = (scale: string): string[] => {
   try {

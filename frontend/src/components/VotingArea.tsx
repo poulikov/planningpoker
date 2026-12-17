@@ -1,15 +1,14 @@
 import { memo, useMemo } from 'react';
 import { Task, Vote } from '../types';
-import { VoteCard, isVotingValue } from './VoteCard';
+import { VoteCard } from './VoteCard';
 import { Timer } from './Timer';
 import { Button } from './Button';
 import { useSessionStore } from '../store/sessionStore';
 import { useSocket } from '../hooks/useSocket';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { MarkdownRenderer } from './MarkdownRenderer';
-
-// Default: Standard Fibonacci (0, 1, 2, 3, 5, 8, 13, 21, ?, ☕)
-const DEFAULT_SCALE = ['0', '1', '2', '3', '5', '8', '13', '21', '?', '☕'];
+import { isVotingValue } from '../lib/voteCardUtils';
+import { DEFAULT_SCALE } from '../lib/votingScale';
 
 export const VotingArea = memo(({ task }: { task: Task | null }) => {
   const { votingState, myVote, votes, session, isAuthor } = useSessionStore();
