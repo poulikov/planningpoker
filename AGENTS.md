@@ -29,7 +29,7 @@ Planning Poker is a real-time web application for agile sprint planning. It allo
 planningpoker/
 ├── frontend/          # React 18 + TypeScript SPA (Vite)
 ├── backend/           # Node.js + Express API + WebSocket server
-├── docker-compose.yml # PostgreSQL database setup (optional)
+├── docker-compose.yml # PostgreSQL 15, backend, and nginx
 ├── .env.example       # Environment configuration template
 └── workdoc/           # Debug reports and documentation (not in git)
 ```
@@ -37,7 +37,7 @@ planningpoker/
 ### Runtime Architecture
 - **Frontend:** Vite dev server on port 5173, proxied API calls to backend
 - **Backend:** Express HTTP server on port 3001 with Socket.io WebSocket
-- **Database:** SQLite by default (Prisma), PostgreSQL optional via docker-compose
+- **Database:** PostgreSQL via Prisma (`provider = "postgresql"`). Docker Compose runs PostgreSQL 15; the backend image applies `npx prisma migrate deploy` before `npm start`
 - **Communication:** REST API for CRUD, Socket.io for real-time updates
 
 ## Technology Stack
@@ -59,8 +59,7 @@ planningpoker/
 | Node.js + Express | HTTP server |
 | Socket.io | WebSocket real-time events |
 | Prisma ORM | Database access |
-| SQLite (default) | Data persistence |
-| PostgreSQL (optional) | Alternative database |
+| PostgreSQL | Data persistence (`provider = "postgresql"`) |
 | Zod | Input validation |
 | tsx | TypeScript execution in dev |
 
@@ -68,26 +67,49 @@ planningpoker/
 
 ### Prerequisites
 ```bash
-# Install dependencies
-npm install
+# Install dependencies in each package (run from the repository root)
+cd backend && npm install
+cd ../frontend && npm install
 
-# Start database (optional - for PostgreSQL)
-docker-compose up -d
+# Full stack: PostgreSQL 15 + backend + nginx.
+# Backend image CMD: npx prisma migrate deploy && npm start
+docker-compose up -d --build
 
-# Setup environment
+# Environment template. DATABASE_URL uses the Compose hostname `postgres`
+# (same value as docker-compose.yml).
 cp .env.example .env
 ```
 
 ### Backend (`cd backend`)
 ```bash
-npm install                # Install dependencies
-npm run dev              # Start dev server with hot reload (tsx watch)
-npm run build            # Compile TypeScript to dist/
-npm run start            # Run compiled production build
-npm run prisma:migrate   # Run database migrations
-npm run prisma:generate  # Generate Prisma client
-npm run prisma:studio    # Open Prisma Studio GUI
-npm run lint             # ESLint check
+npm install              # Install dependencies
+npm run dev              # tsx watch src/index.ts
+npm run build            # tsc
+npm run start            # node dist/index.js
+npm run prisma:generate  # prisma generate
+npm run prisma:migrate   # prisma migrate dev
+npm run prisma:push      # prisma db push (no migration history)
+npm run prisma:studio    # prisma studio
+npm run lint             # eslint .
+npm run test             # node --test test/*.test.cjs
+```
+
+`npm start` runs `node dist/index.js`. The backend image command in `backend/Dockerfile` is `npx prisma migrate deploy && npm start`. Migrations currently in `backend/prisma/migrations/`:
+
+- `20261216180000_init`
+- `20261216183906_add_task_revealed_at`
+
+A database previously created with `npm run prisma:push` (`prisma db push`) must be baselined before `migrate deploy`. The Dockerfile comment records the init migration:
+
+```bash
+npx prisma migrate resolve --applied 20261216180000_init
+```
+
+If that database already has `Task.revealedAt`, record the follow-up migration too, then deploy:
+
+```bash
+npx prisma migrate resolve --applied 20261216183906_add_task_revealed_at
+npx prisma migrate deploy
 ```
 
 ### Frontend (`cd frontend`)
@@ -269,22 +291,38 @@ Extensive console.log statements for debugging:
 
 ## Environment Configuration
 
-### Required Variables (`.env`)
-```bash
-# Backend (SQLite by default)
-DATABASE_URL="file:./dev.db"
-# For PostgreSQL (optional):
-# DATABASE_URL="postgresql://planningpoker:planningpoker@localhost:5432/planningpoker?schema=public"
-PORT=3001
-NODE_ENV=development
+### Required Variables
 
-# Frontend
+Docker Compose and `.env.example` (hostname `postgres` is the Compose service):
+
+```bash
+NODE_ENV=production
+PORT=3001
+DATABASE_URL=postgresql://planningpoker:planningpoker@postgres:5432/planningpoker?schema=public
+VITE_API_URL=http://localhost:3001
+VITE_WS_URL=http://localhost:3001
+POSTGRES_USER=planningpoker
+POSTGRES_PASSWORD=planningpoker
+POSTGRES_DB=planningpoker
+```
+
+Local backend, file `backend/.env` (`dotenv.config()` reads it when the process is started from `backend/`). Use this URL when PostgreSQL listens on the host:
+
+```bash
+NODE_ENV=development
+PORT=3001
+DATABASE_URL=postgresql://planningpoker:planningpoker@localhost:5432/planningpoker?schema=public
+```
+
+Local frontend, file `frontend/.env`:
+
+```bash
 VITE_API_URL=http://localhost:3001
 VITE_WS_URL=http://localhost:3001
 ```
 
 ### Default Values
-All config has sensible defaults for localhost development if env vars are missing.
+`PORT` defaults to `3001`. In development the frontend uses `http://localhost:3001` for `VITE_API_URL` and `VITE_WS_URL` when those variables are unset. Prisma requires `DATABASE_URL` and connects to PostgreSQL.
 
 ## ESLint Configuration
 
@@ -356,9 +394,9 @@ All changes must follow Feature Branch workflow:
 
 ### Local Development Steps
 
-1. Install dependencies: `npm install` in both frontend and backend
-2. Start database (optional): `docker-compose up -d`
-3. Setup backend: `cd backend && npm run prisma:migrate`
+1. Install dependencies: `npm install` in `backend/` and in `frontend/`
+2. Start PostgreSQL. Full stack from the repository root: `docker-compose up -d --build` (the backend container runs `npx prisma migrate deploy && npm start` and serves the app through nginx on port 80). For host dev servers, run PostgreSQL 15 on `localhost:5432` with the `planningpoker` user, password, and database.
+3. Host dev setup: `cp .env.example backend/.env`, set `DATABASE_URL=postgresql://planningpoker:planningpoker@localhost:5432/planningpoker?schema=public`, then `cd backend && npm run prisma:generate && npm run prisma:migrate` (`prisma migrate dev`)
 4. Start backend: `cd backend && npm run dev`
 5. Start frontend: `cd frontend && npm run dev`
 6. Open http://localhost:5173
@@ -379,6 +417,9 @@ Votes automatically reveal when:
 ### Session Recovery
 On page refresh, `App.tsx` fetches session data via REST API and rejoins via WebSocket automatically using URL parameters.
 
-### Database Choice
-- **SQLite:** Default, file-based, no additional setup required
-- **PostgreSQL:** Optional, requires `docker-compose up -d` and updating DATABASE_URL
+### Database
+- **PostgreSQL 15** is the database. `backend/prisma/schema.prisma` uses `provider = "postgresql"`, and `backend/prisma/migrations/migration_lock.toml` locks the same provider.
+- Docker Compose (`docker-compose.yml`) and `.env.example` use `postgresql://planningpoker:planningpoker@postgres:5432/planningpoker?schema=public`.
+- A backend process on the host uses `postgresql://planningpoker:planningpoker@localhost:5432/planningpoker?schema=public` in `backend/.env`.
+- Local schema changes go through `npm run prisma:migrate` (`prisma migrate dev`). The running container applies `backend/prisma/migrations/` with `npx prisma migrate deploy`.
+- `npm run prisma:push` (`prisma db push`) does not write that history. Baseline an existing pushed database with `npx prisma migrate resolve --applied 20261216180000_init` before deploy. Also resolve `20261216183906_add_task_revealed_at` when `Task.revealedAt` is already present.
