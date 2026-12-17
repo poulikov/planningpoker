@@ -4,13 +4,11 @@ import { prisma } from '../index';
 import { z } from 'zod';
 import { authorActionRateLimitOptions } from '../utils/authorRateLimit';
 import { omitAuthorId } from '../utils/publicPayload';
+import { activeParticipantWhere } from '../websocket/handlers';
 
 const router = Router();
 const sessionReadLimiter = rateLimit(authorActionRateLimitOptions());
 const sessionAuthorLimiter = rateLimit(authorActionRateLimitOptions());
-
-// Inactivity timeout: 2 minutes (same as in handlers)
-const INACTIVITY_TIMEOUT = 2 * 60 * 1000;
 
 const createSessionSchema = z.object({
   name: z.string().min(1, 'Session name is required'),
@@ -43,17 +41,11 @@ router.post('/', async (req: Request, res: Response) => {
 
 router.get('/:id', sessionReadLimiter, async (req: Request, res: Response) => {
   try {
-    const cutoffTime = new Date(Date.now() - INACTIVITY_TIMEOUT);
-    
     const session = await prisma.session.findUnique({
       where: { id: req.params.id },
       include: {
         participants: {
-          where: {
-            lastSeenAt: {
-              gte: cutoffTime
-            }
-          },
+          where: activeParticipantWhere(),
           orderBy: { joinedAt: 'asc' },
         },
         tasks: {
