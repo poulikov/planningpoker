@@ -5,7 +5,7 @@ const levels = {
   debug: 'DEBUG',
 };
 
-const log = (level: keyof typeof levels, message: string, meta?: any) => {
+const log = (level: keyof typeof levels, message: string, meta?: unknown) => {
   const timestamp = new Date().toISOString();
   const prefix = `[${timestamp}] [${levels[level]}]`;
 
@@ -17,8 +17,8 @@ const log = (level: keyof typeof levels, message: string, meta?: any) => {
 };
 
 export const logger = {
-  error: (message: string, meta?: any) => log('error', message, meta),
-  warn: (message: string, meta?: any) => log('warn', message, meta),
-  info: (message: string, meta?: any) => log('info', message, meta),
-  debug: (message: string, meta?: any) => log('debug', message, meta),
+  error: (message: string, meta?: unknown) => log('error', message, meta),
+  warn: (message: string, meta?: unknown) => log('warn', message, meta),
+  info: (message: string, meta?: unknown) => log('info', message, meta),
+  debug: (message: string, meta?: unknown) => log('debug', message, meta),
 };
