@@ -8,6 +8,9 @@ import { useSocket } from '../hooks/useSocket';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
+// Default: Standard Fibonacci (0, 1, 2, 3, 5, 8, 13, 21, ?, ☕)
+const DEFAULT_SCALE = ['0', '1', '2', '3', '5', '8', '13', '21', '?', '☕'];
+
 export const VotingArea = memo(({ task }: { task: Task | null }) => {
   const { votingState, myVote, votes, session, isAuthor } = useSessionStore();
   const { startVoting, submitVote, revealVotes, resetVoting, completeTask } = useSocket();
@@ -19,9 +22,6 @@ export const VotingArea = memo(({ task }: { task: Task | null }) => {
     return uniqueValues.size > 1;
   }, [votes]);
 
-  // Default: Standard Fibonacci (0, 1, 2, 3, 5, 8, 13, 21, ?, ☕)
-  const DEFAULT_SCALE = ['0', '1', '2', '3', '5', '8', '13', '21', '?', '☕'];
-  
   const scale = useMemo(() => {
     if (!session?.storyPointsScale) {
       return DEFAULT_SCALE;
@@ -217,7 +217,6 @@ export const VotingArea = memo(({ task }: { task: Task | null }) => {
                 value={value}
                 isSelected={myVote === value}
                 onClick={() => handleSubmitVote(value)}
-                disabled={!!myVote}
               />
             ))}
           </div>
