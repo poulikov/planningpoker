@@ -19,10 +19,11 @@ const httpServer = createServer(app);
 const isProd = process.env.NODE_ENV === 'production';
 const PORT = process.env.PORT || 3001;
 
-// CORS configuration
-// In production, allow all origins (nginx handles the proxy)
-// In development, allow the dev server
-const corsOrigin = isProd ? '*' : (process.env.VITE_API_URL || 'http://localhost:5173');
+// Production is same-origin through nginx (relative /api and /socket.io).
+// Do not send Access-Control-Allow-Origin: * with credentials: that combination
+// is invalid for credentialed browser requests, and this app does not use cookies.
+// Development allows the Vite dev server.
+const corsOrigin = isProd ? false : (process.env.VITE_API_URL || 'http://localhost:5173');
 
 const io = new Server(httpServer, {
   cors: {
@@ -33,7 +34,7 @@ const io = new Server(httpServer, {
 
 app.use(cors({
   origin: corsOrigin,
-  credentials: true,
+  credentials: corsOrigin !== false,
 }));
 app.use(express.json());
 

@@ -1,6 +1,6 @@
 import { Socket } from 'socket.io';
 import { Server } from 'socket.io';
-import { PrismaClient } from '@prisma/client';
+import { Prisma, PrismaClient } from '@prisma/client';
 import { logger } from '../utils/logger';
 import { omitAuthorId } from '../utils/publicPayload';
 
@@ -160,6 +160,32 @@ function unregisterParticipantSocket(participantId: string, socketId: string): b
 function hasActiveSockets(participantId: string): boolean {
   const sockets = participantSockets.get(participantId);
   return sockets !== undefined && sockets.size > 0;
+}
+
+// Open sockets, and disconnects still inside the grace period, count as present.
+// lastSeenAt is refreshed only by the browser ping, which a background tab can
+// pause for longer than INACTIVITY_TIMEOUT while Engine.IO ping/pong keeps the
+// Socket.IO connection open.
+function presentParticipantIds(): string[] {
+  return [...new Set([
+    ...participantSockets.keys(),
+    ...pendingDisconnectTimers.keys(),
+  ])];
+}
+
+export function activeParticipantWhere(): Prisma.ParticipantWhereInput {
+  const cutoffTime = new Date(Date.now() - INACTIVITY_TIMEOUT);
+  const presentIds = presentParticipantIds();
+  if (presentIds.length === 0) {
+    return { lastSeenAt: { gte: cutoffTime } };
+  }
+
+  return {
+    OR: [
+      { lastSeenAt: { gte: cutoffTime } },
+      { id: { in: presentIds } },
+    ],
+  };
 }
 
 function cancelPendingDisconnect(participantId: string): void {
@@ -729,14 +755,10 @@ async function removeParticipantIfStillDisconnected(
 
 // Helper function to get active participants (not timed out)
 async function getActiveParticipants(sessionId: string, prisma: PrismaClient) {
-  const cutoffTime = new Date(Date.now() - INACTIVITY_TIMEOUT);
-  
   const participants = await prisma.participant.findMany({
-    where: { 
+    where: {
       sessionId,
-      lastSeenAt: {
-        gte: cutoffTime
-      }
+      ...activeParticipantWhere(),
     },
     orderBy: { joinedAt: 'asc' },
   });
@@ -748,14 +770,17 @@ async function getActiveParticipants(sessionId: string, prisma: PrismaClient) {
 async function cleanupInactiveParticipants(sessionId: string, io: Server, prisma: PrismaClient) {
   try {
     const cutoffTime = new Date(Date.now() - INACTIVITY_TIMEOUT);
-    
-    // Find inactive participants
+    const presentIds = presentParticipantIds();
+
+    // Find inactive participants. A live socket is not inactive, even when
+    // the browser has stopped sending application pings.
     const inactiveParticipants = await prisma.participant.findMany({
       where: {
         sessionId,
         lastSeenAt: {
           lt: cutoffTime
-        }
+        },
+        ...(presentIds.length > 0 ? { id: { notIn: presentIds } } : {}),
       }
     });
     
